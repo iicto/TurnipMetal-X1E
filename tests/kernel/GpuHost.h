@@ -77,12 +77,26 @@ struct Pages {
     bool read_only=false,contiguous=false,refused=false;   /* refused: nobody can wire them */
     std::function<void()> unwired;                     /* once, right after the last holder let go */
     IOOptionBits purge=kIOMemoryPurgeableNonVolatile;
-    explicit Pages(size_t size):bytes(static_cast<uint8_t *>(std::aligned_alloc(Page,size))),physical(size/Page)
+    explicit Pages(size_t size):physical(size/Page)
     {
+#ifdef __APPLE__
+        bytes=static_cast<uint8_t *>(mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0));
+        if(bytes==MAP_FAILED)bytes=nullptr;
+#else
+        bytes=static_cast<uint8_t *>(std::aligned_alloc(Page,size));
         madvise(bytes,size,MADV_DONTNEED);             /* zeros, and resident only where it is used */
+#endif
         newest=this;
     }
-    ~Pages() {evict();std::free(bytes);}
+    ~Pages()
+    {
+        evict();
+#ifdef __APPLE__
+        if(bytes)munmap(bytes,physical.size()*Page);
+#else
+        std::free(bytes);
+#endif
+    }
     Pages(const Pages &)=delete;
     Pages &operator=(const Pages &)=delete;
     void populate()

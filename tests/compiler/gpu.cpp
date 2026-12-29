@@ -189,6 +189,29 @@ bool exchangeInMemory(nir_builder *b, nir_intrinsic_instr *op, void *data) {
         wait();
         return nir_def_replace(&op->def, nir_vec(b, words, 4)), true;
     }
+    case nir_intrinsic_read_first_invocation: other = first; break;
+    case nir_intrinsic_read_invocation: other = nir_iadd(b, first, op->src[1].ssa); break;
+    case nir_intrinsic_reduce:
+    case nir_intrinsic_inclusive_scan:
+    case nir_intrinsic_exclusive_scan: {
+        // 补齐 ARM64 lavapipe (wave=4) 模拟更宽 simdgroup 时所需的归约与前缀和
+        const auto red = static_cast<nir_op>(nir_intrinsic_reduction_op(op));
+        const uint64_t identity = red == nir_op_imul ? 1 : (red == nir_op_iand || red == nir_op_umin) ? ~0ull : 0;
+        nir_store_shared(b, op->src[0].ssa, place(thread), .align_mul = 16);
+        wait();
+        nir_def *acc = nir_imm_intN_t(b, identity, op->def.bit_size);
+        if (op->def.num_components > 1) acc = nir_replicate(b, acc, op->def.num_components);
+        const bool isReduce = op->intrinsic == nir_intrinsic_reduce;
+        const bool isIncl = op->intrinsic == nir_intrinsic_inclusive_scan;
+        for (unsigned n = 0; n < threads; ++n) {
+            nir_def *v = nir_load_shared(b, op->def.num_components, op->def.bit_size, place(nir_iadd_imm(b, first, n)), .align_mul = 16);
+            nir_def *next = nir_build_alu2(b, red, acc, v);
+            if (isReduce || (isIncl && n == 0)) acc = n == 0 ? v : next;
+            else acc = nir_bcsel(b, isIncl ? nir_uge_imm(b, lane, n) : nir_ugt_imm(b, lane, n), next, acc);
+        }
+        wait();
+        return nir_def_replace(&op->def, acc), true;
+    }
     case nir_intrinsic_quad_swap_horizontal: other = nir_ixor(b, thread, nir_imm_int(b, 1)); break;
     case nir_intrinsic_shuffle_xor: other = nir_ixor(b, thread, op->src[1].ssa); break;
     case nir_intrinsic_shuffle_down: other = nir_iadd(b, first, nir_iand_imm(b, nir_iadd(b, lane, op->src[1].ssa), threads - 1)); break;

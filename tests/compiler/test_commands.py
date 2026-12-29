@@ -28,7 +28,7 @@ ret void
 !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write"}}}}}}
 '''
 NOTHING = 0x70108000
-RESTART, DRAW = (0x409b0181, 0x40930f01, 0x409b1501), 0x70380007
+RESTART, DRAW = (0x409b0001, 0x48910901, 0x48980301), 0x70380007
 
 
 def header(count, stride, copied, work, work_words, vertex=0, fragment=0, kernel=0, threadgroup=0, fragment_table=0, kernel_table=0, strides=0,
@@ -159,7 +159,7 @@ call void @air.draw_indexed_primitives_render_command.p1i{bits}(ptr addrspace(1)
             command, old, draw, address = self.run_(call, patches=True)
             words = struct.unpack_from('<66I', command, draw)
             constants = *halves(address), *halves(address + 10 if controls else 0), 24, 0
-            self.assertEqual((packet4(0xab3a, 6),) + constants + (NOTHING,) * 13, words[:20])
+            self.assertEqual((packet4(0xab4a, 6),) + constants + (NOTHING,) * 13, words[:20])
             for at, bit, domain in ((20, 10, 1), (43, 11, 0)):
                 self.assertEqual((packet7(0x47, 2), 1 << 28 | 1 << 23 | bit << 18, 20), words[at:at + 3])
                 one, first = words[at + 3:at + 23], 0 if names else 3

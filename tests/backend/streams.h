@@ -28,6 +28,7 @@ public:
 
     std::map<uint32_t, uint32_t> registers;
     uint32_t passes = CP_SET_DRAW_STATE__0_GMEM;       // whose draw states to run
+    bool checkRenderMode = false;                      // skip CP_COND_REG_EXEC(RENDER_MODE) blocks that mismatch CP_SET_MARKER
 
 private:
     static const uint32_t *words(uint64_t iova, uint32_t dwords) {
@@ -81,8 +82,14 @@ private:
     }
 
     bool isOff(uint32_t condition) const {
-        const uint32_t predicate = (condition & CP_COND_REG_EXEC_0_PRED_BIT__MASK) >> CP_COND_REG_EXEC_0_PRED_BIT__SHIFT;
-        return (condition & CP_COND_REG_EXEC_0_MODE__MASK) == CP_COND_REG_EXEC_0_MODE(PRED_TEST) && off >> predicate & 1;
+        const uint32_t mode = condition & CP_COND_REG_EXEC_0_MODE__MASK;
+        if (mode == CP_COND_REG_EXEC_0_MODE(PRED_TEST)) {
+            const uint32_t predicate = (condition & CP_COND_REG_EXEC_0_PRED_BIT__MASK) >> CP_COND_REG_EXEC_0_PRED_BIT__SHIFT;
+            return off >> predicate & 1;
+        }
+        if (checkRenderMode && mode == CP_COND_REG_EXEC_0_MODE(RENDER_MODE))
+            return renderMode && !(condition & renderMode);
+        return false;
     }
 
     void execute(const Packet &packet) {
@@ -125,6 +132,14 @@ private:
                 *words(address(1), 1) >= p[3])
                 *const_cast<uint32_t *>(words(address(5), 1)) = p[7];
             break;
+        case CP_SET_MARKER:
+            if (!(p[0] & A6XX_CP_SET_MARKER_0_MARKER_MODE__MASK)) {
+                const uint32_t mode = p[0] & A6XX_CP_SET_MARKER_0_MODE__MASK;
+                renderMode = mode == RM6_BIN_VISIBILITY ? CP_COND_REG_EXEC_0_BINNING
+                           : mode == RM6_DIRECT_RENDER  ? CP_COND_REG_EXEC_0_SYSMEM
+                                                        : CP_COND_REG_EXEC_0_GMEM;
+            }
+            break;
         case CP_REG_TEST:
             if (p[0] & A6XX_CP_REG_TEST_0_PRED_UPDATE) off = (off & ~p[1]) | (p[1] & ~p[2]);
             break;
@@ -149,4 +164,5 @@ private:
     std::map<uint32_t, DrawState> waiting;
     std::map<uint32_t, Packets> ran;
     uint32_t off = 0;                                  // the predicates known not to be set
+    uint32_t renderMode = 0;                           // current CP_SET_MARKER render mode bit for CP_COND_REG_EXEC
 };
