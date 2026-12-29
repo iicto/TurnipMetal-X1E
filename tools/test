@@ -21,7 +21,7 @@ import time
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
-BUILD = REPO / 'build'
+BUILD = Path(os.environ.get('BUILD_ROOT', str(REPO / 'build'))).resolve()
 LLVM = Path(os.environ.get('LLVM', '/usr/lib/llvm-21'))
 VERBATIM = ('LICENSES/', 'mesa/')                      # other projects' files, and patches, whose context lines end in blanks
 
@@ -115,10 +115,14 @@ def run_test(test):
 
 
 def main():
+    global BUILD
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('names', nargs='*', metavar='NAME')
+    parser.add_argument('--build', type=Path, help='build directory holding backend/store, lab and TurnipMetal.bundle (default: $BUILD_ROOT or build)')
     parser.add_argument('--jobs', type=int, default=min(4, os.cpu_count()), help='tests at a time (default: 4; AddressSanitizer takes memory)')
     args = parser.parse_args()
+    if args.build:
+        BUILD = args.build.resolve()
     checks = {'format': check_format, 'headers': check_headers}
     tests = tomllib.loads((REPO / 'tests/host-tests.toml').read_text())['test']
     if args.names:

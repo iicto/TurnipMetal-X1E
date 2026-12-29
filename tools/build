@@ -90,12 +90,41 @@ def compile_bundle(output, inputs, sdk, image, jobs, programs):
         image, 'sh', '-ec', '\n'.join('python3 /project/' + stage for stage in stages))
 
 
+def compile_bundle_native(output, inputs, sdk, toolchain_id, jobs, programs, linker, llvm, rcodesign):
+    """Run the build stages directly on the host without Docker."""
+    cache = inputs / 'compile-cache'
+    for directory in (cache / 'ccache', output / 'tmp'):
+        directory.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        'BUILD_ROOT': str(output), 'TMPDIR': str(output / 'tmp'), 'MACOS_SDK': str(sdk),
+        'LLVM': str(llvm), 'LINKER': str(linker), 'RCODESIGN': str(rcodesign),
+        'TOOLCHAIN': f'{toolchain_id} {digest(sdk / "SDKSettings.json")}', 'JOBS': str(jobs),
+        'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONHASHSEED': '1', 'ZERO_AR_DATE': '1',
+        'CCACHE_DIR': str(cache / 'ccache'), 'CCACHE_MAXSIZE': '8G', 'CCACHE_NOHASHDIR': '1',
+        'CCACHE_SLOPPINESS': 'include_file_ctime,include_file_mtime', 'CCACHE_COMPILERCHECK': 'content',
+    }
+    stages = [
+        [sys.executable, REPO / 'tools/metal_backend.py'],
+        [sys.executable, REPO / 'tools/metal_compiler.py'],
+        [sys.executable, REPO / 'tools/metal_driver.py',
+         '--vulkan', output / 'backend/mesa/include',
+         '--backend', output / 'backend/driver/libadreno.a',
+         '--compiler', output / 'compiler/libMetalCompiler.dylib',
+         '--output', output],
+    ]
+    if programs:
+        stages.append([sys.executable, REPO / 'tools/metal_programs.py', output / 'programs'])
+    for stage in stages:
+        run(*stage, cwd=output, env=env)
+
+
 def record(bundle, mesa, sdk, image):
     """What the bundle was built from."""
     commit = output_of('git', '-C', REPO, 'rev-parse', 'HEAD') + ('-dirty' if output_of('git', '-C', REPO, 'status', '--porcelain') else '')
     return {
         'turnipmetal': commit, 'mesa': mesa['commit'], 'llvm': LLVM['version'],
-        'chips': re.findall(r'\b0x44\w+', (REPO / 'shader_abi.h').read_text()),
+        'chips': re.findall(r'\b0x4[34][0-9a-fA-F]{6}\b', (REPO / 'shader_abi.h').read_text()),
         'gpu_abi': int(re.search(r'GpuAbiVersion = (\d+)', (REPO / 'gpu_abi.h').read_text())[1]),
         'sdk': digest(sdk / 'SDKSettings.json'), 'image': image,
         'files': {str(file.relative_to(bundle)): digest(file) for file in sorted(bundle.rglob('*')) if file.is_file()}}
@@ -107,6 +136,13 @@ def main():
     parser.add_argument('--inputs', type=Path, default=REPO / 'inputs', help='the SDK, downloads and the compile cache (default: inputs)')
     parser.add_argument('--sdk', type=Path, help='the macOS SDK of Xcode 26.1 (default: INPUTS/MacOSX26.1.sdk)')
     parser.add_argument('--image', help='a container image with the tools of tools/Dockerfile (default: one built from it)')
+    parser.add_argument('--native', action='store_true', help='build directly on the host without Docker')
+    parser.add_argument('--linker', default=os.environ.get('LINKER', '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'),
+                        help='Apple ld64 path for --native (default: $LINKER or /opt/apple-toolchain/bin/aarch64-apple-darwin-ld)')
+    parser.add_argument('--llvm', type=Path, default=Path(os.environ.get('LLVM', '/usr/lib/llvm-21')),
+                        help='LLVM 21 prefix for --native (default: $LLVM or /usr/lib/llvm-21)')
+    parser.add_argument('--rcodesign', default=os.environ.get('RCODESIGN', 'rcodesign'),
+                        help='rcodesign binary for --native (default: $RCODESIGN or rcodesign)')
     parser.add_argument('--jobs', type=int, default=os.cpu_count())
     parser.add_argument('--programs', action='store_true', help='also build metal-conformance, metal-bench and metal-rays')
     args = parser.parse_args()
@@ -120,8 +156,16 @@ def main():
     backend['fetch'](output / 'backend/store', inputs / 'git/mesa')
     backend['prepare'](output / 'backend/store', output / 'backend/mesa')
     unpack_llvm(inputs, output / 'compiler/llvm')
-    image = output_of('docker', 'image', 'inspect', '--format', '{{.Id}}', args.image or container_image())
-    compile_bundle(output, inputs, sdk, image, args.jobs, args.programs)
+    if args.native:
+        llvm_dir = args.llvm.resolve()
+        linker = Path(args.linker).resolve() if Path(args.linker).is_file() else args.linker
+        clang_ver = output_of(llvm_dir / 'bin/clang', '--version').splitlines()[0]
+        linker_id = digest(linker)[:16] if isinstance(linker, Path) else str(linker)
+        image = f'native:{clang_ver}:{linker_id}'
+        compile_bundle_native(output, inputs, sdk, image, args.jobs, args.programs, linker, llvm_dir, args.rcodesign)
+    else:
+        image = output_of('docker', 'image', 'inspect', '--format', '{{.Id}}', args.image or container_image())
+        compile_bundle(output, inputs, sdk, image, args.jobs, args.programs)
     bundle = output / 'TurnipMetal.bundle'
     (output / 'TurnipMetal.json').write_text(json.dumps(record(bundle, backend['PIN'], sdk, image), indent=2) + '\n')
     print(bundle)

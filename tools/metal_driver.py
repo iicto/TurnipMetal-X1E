@@ -15,8 +15,9 @@ import subprocess
 
 PROJECT = Path(__file__).resolve().parents[1]
 SDK = Path(os.environ.get('MACOS_SDK', '/macos-sdk'))
-LLVM = Path('/usr/lib/llvm-21/bin')
-LD = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+LLVM = Path(os.environ.get('LLVM', '/usr/lib/llvm-21')) / 'bin'
+LD = os.environ.get('LINKER', '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
+RCODESIGN = os.environ.get('RCODESIGN', 'rcodesign')
 DEPLOYMENT, SDK_VERSION = '26.0', '26.1'
 PRINCIPAL = '_OBJC_CLASS_$_TurnipMetalDevice'
 
@@ -78,7 +79,7 @@ def compiler_identity(plugin):
 
 
 def assemble(executable, plugin, output):
-    signer = ['rcodesign', 'sign', '--config-file', '/dev/null']
+    signer = [RCODESIGN, 'sign', '--config-file', '/dev/null']
     bundle = output / 'assembled/TurnipMetal.bundle'
     shutil.rmtree(bundle.parent, ignore_errors=True)
     contents, resources = bundle / 'Contents', bundle / 'Contents/Resources'

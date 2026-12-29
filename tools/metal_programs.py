@@ -15,8 +15,10 @@ import sys
 PROJECT = Path(__file__).resolve().parents[1]
 CONFORMANCE, BENCH = PROJECT / 'tests/conformance', PROJECT / 'bench'
 SDK = Path(os.environ.get('MACOS_SDK', '/macos-sdk'))
-CLANG = '/usr/lib/llvm-21/bin/clang++'
-LD = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+LLVM = Path(os.environ.get('LLVM', '/usr/lib/llvm-21')) / 'bin'
+CLANG = str(LLVM / 'clang++')
+LD = os.environ.get('LINKER', '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
+RCODESIGN = os.environ.get('RCODESIGN', 'rcodesign')
 FRAMEWORKS = ('CoreGraphics', 'CoreVideo', 'Foundation', 'ImageIO', 'IOKit', 'IOSurface', 'Metal', 'QuartzCore')
 PROGRAMS = {
     'metal-conformance': sorted(f for d in (CONFORMANCE, CONFORMANCE / 'cases') for f in d.iterdir() if f.suffix in ('.mm', '.cpp')),
@@ -47,7 +49,7 @@ def main():
     for name, used in PROGRAMS.items():
         run(LD, '-arch', 'arm64e', '-platform_version', 'macos', '26.0', '26.1', '-syslibroot', SDK, '-o', output / name,
             objects[device], *(objects[source] for source in used), *(a for f in FRAMEWORKS for a in ('-framework', f)), '-lobjc', '-lc++', '-lSystem')
-        run('rcodesign', 'sign', '--config-file', '/dev/null', output / name)
+        run(RCODESIGN, 'sign', '--config-file', '/dev/null', output / name)
 
 
 if __name__ == '__main__':

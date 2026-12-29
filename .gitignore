@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 /build/
+/build-*/
 /inputs/
 __pycache__/
 *.pyc
+

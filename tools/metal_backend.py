@@ -21,9 +21,9 @@ import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
 PIN = tomllib.loads((REPO / 'pins/mesa.lock.toml').read_text())['source']
-ROOT = Path('/build/backend')
-LLVM = Path('/usr/lib/llvm-21/bin')
-LINKER = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+ROOT = Path(os.environ.get('BUILD_ROOT', '/build')) / 'backend'
+LLVM = Path(os.environ.get('LLVM', '/usr/lib/llvm-21')) / 'bin'
+LINKER = os.environ.get('LINKER', '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
 OPTIONS = ('gallium-drivers= vulkan-drivers=freedreno platforms= glx=disabled egl=disabled gbm=disabled opengl=false gles1=disabled '
            'gles2=disabled llvm=disabled shared-glapi=disabled xmlconfig=disabled shader-cache=disabled tools= build-tests=false '
            'video-codecs= vulkan-layers= libunwind=disabled lmsensors=disabled valgrind=disabled expat=disabled zstd=disabled '
@@ -31,7 +31,7 @@ OPTIONS = ('gallium-drivers= vulkan-drivers=freedreno platforms= glx=disabled eg
 LIBRARY = 'src/freedreno/vulkan/libvulkan_freedreno.a'
 # The generated tables that name every function a driver might have.
 TABLES = ('tu_entrypoints.cc', 'vk_common_entrypoints.c', 'vk_cmd_enqueue_entrypoints.c', 'wsi_common_entrypoints.c')
-GENERATION = '<A8XX>'
+GENERATION = '<A7XX>'
 
 
 def run(*args, **kwargs):
@@ -96,7 +96,7 @@ class Symbols:
             self.by_function.setdefault(function, set()).add(name)
 
     def has(self, function, variant):
-        """A function, or with VARIANT, such as <A8XX>, that instance of a template."""
+        """A function, or with VARIANT, such as <A7XX>, that instance of a template."""
         start = f'_Z{len(function)}{function}'
         instance = f'{start}IL4chip{variant[2]}E' if variant else None
         return any(name.startswith(instance) if instance else name == function or not name.startswith(start + 'I')
@@ -188,8 +188,10 @@ class Build:
 def darwin_cross(output, sdk):
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', str(sdk), '-fstack-protector-strong']
     cross = output / 'darwin.cross'
+    ccache = shutil.which('ccache')
+    tool_entry = lambda tool: f"['{ccache}', '{LLVM / tool}']" if ccache else f"'{LLVM / tool}'"
     cross.write_text('[binaries]\n' +
-                     ''.join(f"{key} = ['/usr/bin/ccache', '{LLVM / tool}']\n" for key, tool in
+                     ''.join(f"{key} = {tool_entry(tool)}\n" for key, tool in
                              [('c', 'clang'), ('cpp', 'clang++'), ('objc', 'clang')]) +
                      f"ar = '{LLVM / 'llvm-ar'}'\npkg-config = '/usr/bin/false'\n"
                      "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
@@ -234,9 +236,10 @@ def build(tree, output, sdk=None, host_includes=None, jobs='6', driver_options=(
 
 
 def main():
-    """In the build container, on the tree that tools/build prepared."""
+    """In the build container or native host, on the tree that tools/build prepared."""
     # Without them Meson takes sccache for this machine's compilers, whose cache no other build shares.
-    os.environ.update({name + machine: 'ccache ' + tool for name, tool in (('CC', 'cc'), ('CXX', 'c++')) for machine in ('', '_FOR_BUILD')})
+    prefix = 'ccache ' if shutil.which('ccache') else ''
+    os.environ.update({name + machine: prefix + tool for name, tool in (('CC', 'cc'), ('CXX', 'c++')) for machine in ('', '_FOR_BUILD')})
     build(ROOT / 'mesa', ROOT, sdk=Path(os.environ['MACOS_SDK']), jobs=os.environ.get('JOBS', '6'))
 
 
