@@ -8,7 +8,7 @@
 面向 Adreno 的完整 Metal 驱动：用户态驱动、着色器编译器与内核调度核心。<br>
 系统把它当作一块普通的 GPU 加载，桌面、应用与机器学习框架无需改动。
 
-![Metal](https://img.shields.io/badge/Metal-3%20%7C%204-lightgrey) ![GPU](https://img.shields.io/badge/GPU-Adreno%20830-red) ![tests](https://img.shields.io/badge/conformance-358%2F358-brightgreen) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSE)
+![Metal](https://img.shields.io/badge/Metal-3%20%7C%204-lightgrey) ![GPU](https://img.shields.io/badge/GPU-Adreno%20830%20%7C%20X1--85-red) ![tests](https://img.shields.io/badge/conformance-358%2F358-brightgreen) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSE)
 
 [支持状态](#支持状态) · [性能](#性能) · [架构](#架构) · [技术路线对比](#技术路线对比) · [移植](#移植) · [构建](#构建) · [English](README.md)
 
@@ -40,9 +40,10 @@
 | GPU | 芯片 | 设备 | 状态 |
 | --- | --- | --- | --- |
 | Adreno 830 | 骁龙 8 至尊版（SM8750） | 一加平板 2 Pro、OPPO Pad 4 Pro、OnePlus Pad 3，macOS 27 | ✅ 日常使用 |
+| Adreno X1-85（`0x43050c01`） | 骁龙 X Elite（X1E-78-100） | Lenovo Yoga Slim 7x（83ED），macOS 27.3（`26C60`，`x1e-native-metal=2`） | ✅ 358/358 全绿、407.3M rays/s |
 | Adreno 830 | 骁龙 8 至尊版（SM8750） | 一加 13，macOS 27 | 🟡 移植中 |
 
-骁龙 8 至尊版各机型的 GPU 相同，共用同一份驱动包；硬件驱动位于 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)，新设备只需提供固件与接线代码，见[移植](#移植)。
+骁龙 8 至尊版各机型的 GPU 相同，共用同一份驱动包，硬件驱动位于 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)；骁龙 X Elite（Adreno X1-85 / A7XX）的内核硬件适配层（`X1ETurnipHw` + 4 环抢占 + GPU_SMMU PRR）位于 [iicto/Snapdragon-Hackintosh](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226` 分支），配套 macOS 安装脚本见 `tools/install-macos-turnip.sh`。新设备只需提供固件与接线代码，见[移植](#移植)。
 
 ### 功能
 

@@ -8,7 +8,7 @@
 A complete Metal driver for Adreno: user-space driver, shader compiler and the core of the kernel driver.<br>
 The system loads it like any other GPU. The desktop, applications and machine learning frameworks run unchanged.
 
-![Metal](https://img.shields.io/badge/Metal-3%20%7C%204-lightgrey) ![GPU](https://img.shields.io/badge/GPU-Adreno%20830-red) ![tests](https://img.shields.io/badge/conformance-358%2F358-brightgreen) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSE)
+![Metal](https://img.shields.io/badge/Metal-3%20%7C%204-lightgrey) ![GPU](https://img.shields.io/badge/GPU-Adreno%20830%20%7C%20X1--85-red) ![tests](https://img.shields.io/badge/conformance-358%2F358-brightgreen) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSE)
 
 [Status](#status) · [Performance](#performance) · [Architecture](#architecture) · [Approaches compared](#approaches-compared) · [Porting](#porting) · [Building](#building) · [中文](README.zh-CN.md)
 
@@ -40,9 +40,10 @@ The system loads it like any other GPU. The desktop, applications and machine le
 | GPU | Chip | Device | Status |
 | --- | --- | --- | --- |
 | Adreno 830 | Snapdragon 8 Elite (SM8750) | OnePlus Pad 2 Pro, OPPO Pad 4 Pro and OnePlus Pad 3, macOS 27 | ✅ in daily use |
+| Adreno X1-85 (`0x43050c01`) | Snapdragon X Elite (X1E-78-100) | Lenovo Yoga Slim 7x (83ED), macOS 27.3 (`26C60`, `x1e-native-metal=2`) | ✅ 358/358 conformance PASS, 407.3M rays/s |
 | Adreno 830 | Snapdragon 8 Elite (SM8750) | OnePlus 13, macOS 27 | 🟡 port in progress |
 
-All Snapdragon 8 Elite devices have the same GPU and share one driver bundle. The hardware driver is in [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos); a new device brings only its firmware and glue code. See [Porting](#porting).
+All Snapdragon 8 Elite devices have the same GPU and share one driver bundle. The hardware driver is in [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos); the Snapdragon X Elite (Adreno X1-85 / A7XX) kernel hardware adapter (`X1ETurnipHw` + 4-ring preemption + GPU_SMMU PRR) is in [iicto/Snapdragon-Hackintosh](https://github.com/iicto/Snapdragon-Hackintosh) (`unified-20261226`). A new device brings only its firmware and glue code. See [Porting](#porting).
 
 ### Features
 
