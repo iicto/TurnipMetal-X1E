@@ -40,7 +40,7 @@
 | GPU | 芯片 | 设备 | 状态 |
 | --- | --- | --- | --- |
 | Adreno 830 | 骁龙 8 至尊版（SM8750） | 一加平板 2 Pro、OPPO Pad 4 Pro、OnePlus Pad 3，macOS 27 | ✅ 日常使用 |
-| Adreno X1-85（`0x43050c01`） | 骁龙 X Elite（X1E-78-100） | Lenovo Yoga Slim 7x（83ED），macOS 27.3（`26C60`，`x1e-native-metal=2`） | ✅ 358/358 全绿、407.3M rays/s |
+| Adreno X1-85（`0x43050c01`） | 骁龙 X Elite（X1E-78-100） | Lenovo Yoga Slim 7x（83ED），macOS 27.3（`26C60`，`x1e-native-metal=2`） | ✅ 358/358 全绿、407.3M rays/s、FP32 3.67 / FP16 4.27 TFLOPS |
 | Adreno 830 | 骁龙 8 至尊版（SM8750） | 一加 13，macOS 27 | 🟡 移植中 |
 
 骁龙 8 至尊版各机型的 GPU 相同，共用同一份驱动包，硬件驱动位于 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)；骁龙 X Elite（Adreno X1-85 / A7XX）的内核硬件适配层（`X1ETurnipHw` + 4 环抢占 + GPU_SMMU PRR）位于 [iicto/Snapdragon-Hackintosh](https://github.com/iicto/Snapdragon-Hackintosh)（`unified-20261226` 分支），配套 macOS 安装脚本见 `tools/install-macos-turnip.sh`。新设备只需提供固件与接线代码，见[移植](#移植)。
@@ -75,6 +75,27 @@ GPU 家族报告为 Apple 1–3、Mac 1–2、Common 1–3 与 Metal 4。各项�
 | MLX 单精度矩阵乘法，2048 × 2048 | 286 GFLOPS |
 
 测试方法见[测试](docs/TESTING.zh-CN.md)。
+
+### Adreno X1-85（Lenovo Yoga Slim 7x，macOS 27.3 `26C60`）
+
+同一台真机（`X1E-78-100` / 32 GB LPDDR5X-8448，交流电性能模式，3 轮中位数；`gpu_microbench` 锁定 OPP11）：
+
+| 评测项 | Mode 1（`NativeMetal V2`） | Mode 2（`TurnipMetal` 初始适配） | Mode 2（`TurnipMetal` + 128-wide + `0057-v7`） | 变化（vs 初始 / vs Mode 1） |
+| --- | ---: | ---: | ---: | :--- |
+| `BENCH_ALU_FP32` | 1.893 TFLOPS | 0.559 TFLOPS | **3.669 TFLOPS**（DCVS 3.673） | **6.56× / 1.94×** |
+| `BENCH_ALU_FP16` | 3.740 TFLOPS | 0.580 TFLOPS | **4.268 TFLOPS**（DCVS 4.274；`f16_u4_constbuf` 7.478） | **7.36× / +14.1%** |
+| `BENCH_BW_SCALAR` | 81.25 GB/s（峰值 95.56） | 70.59 GB/s | **96.44 GB/s**（峰值 99.40） | **+36.6% / +18.7%** |
+| `BENCH_BW_VEC4` | 84.03 GB/s（峰值 95.83） | 68.51 GB/s | **93.86 GB/s**（峰值 97.37） | **+37.0% / +11.7%** |
+| `BENCH_SGEMM_1024` | 97.21 GFLOPS | 80.81 GFLOPS | **82.29 GFLOPS** | +1.8% / −15.3% |
+| `BENCH_BLUR3K_6PASS` | 1.20 ms（835.5 FPS） | 1.08 ms（925.8 FPS） | **1.03 ms（968.6 FPS）** | **+4.6% / +15.9%** |
+| `BENCH_SUBMIT_SYNC_100` | 36.58 µs/submit | 27.70 µs/submit | **22.69 µs/submit** | **−18.1% / −38.0%** |
+| `BENCH_DISPATCH_INDEP_500` | 2.07 µs/dispatch | 2.03 µs/dispatch | **1.44 µs/dispatch** | **−29.1% / −30.4%** |
+| `BENCH_DISPATCH_RAW_500` | 1.97 µs/dispatch | 4.42 µs/dispatch | **3.61 µs/dispatch** | −18.3% / +83.2% |
+| Geekbench 7.1.2 Metal | 21,365 | 12,450 | **13,467**（13,474 / 13,467 / 13,313） | **+8.2% / −37.0%** |
+| Geekbench 7.1.2 OpenCL | 16,419 | 12 | **9,166**（9,196 / 9,157 / 9,166） | 自 12 修复上线 / −44.2% |
+| `metal-conformance` / `pixel_regression` | — / 21/21 | 358/358 / 21/21 | **358/358（0 失败）/ 21/21 PASS** | 全绿；`chk_f16_map` 16/16 精确 |
+
+<sub>`0057-v7` 针对 A7XX 计算循环整合了三合一优化（禁循环 `fmad` 升格进 Shared Reg + `ir3_ra` 奇偶 2-Bank 3-Way 冲突软规避 + 纯浮点 2-Const preheader 提升），零洗源指令、100% 比特精确，寄存器占用与 `max_waves` 零回退。</sub>
 
 ## 架构
 

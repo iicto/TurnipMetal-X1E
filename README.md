@@ -40,7 +40,7 @@ The system loads it like any other GPU. The desktop, applications and machine le
 | GPU | Chip | Device | Status |
 | --- | --- | --- | --- |
 | Adreno 830 | Snapdragon 8 Elite (SM8750) | OnePlus Pad 2 Pro, OPPO Pad 4 Pro and OnePlus Pad 3, macOS 27 | ✅ in daily use |
-| Adreno X1-85 (`0x43050c01`) | Snapdragon X Elite (X1E-78-100) | Lenovo Yoga Slim 7x (83ED), macOS 27.3 (`26C60`, `x1e-native-metal=2`) | ✅ 358/358 conformance PASS, 407.3M rays/s |
+| Adreno X1-85 (`0x43050c01`) | Snapdragon X Elite (X1E-78-100) | Lenovo Yoga Slim 7x (83ED), macOS 27.3 (`26C60`, `x1e-native-metal=2`) | ✅ 358/358 conformance PASS, 407.3M rays/s, FP32 3.67 / FP16 4.27 TFLOPS |
 | Adreno 830 | Snapdragon 8 Elite (SM8750) | OnePlus 13, macOS 27 | 🟡 port in progress |
 
 All Snapdragon 8 Elite devices have the same GPU and share one driver bundle. The hardware driver is in [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos); the Snapdragon X Elite (Adreno X1-85 / A7XX) kernel hardware adapter (`X1ETurnipHw` + 4-ring preemption + GPU_SMMU PRR) is in [iicto/Snapdragon-Hackintosh](https://github.com/iicto/Snapdragon-Hackintosh) (`unified-20261226`). A new device brings only its firmware and glue code. See [Porting](#porting).
@@ -75,6 +75,27 @@ OnePlus Pad 2 Pro, default settings, one version of the system and the driver:
 | MLX single-precision matrix multiplication, 2048 × 2048 | 286 GFLOPS |
 
 [Testing](docs/TESTING.md) describes how these are measured.
+
+### Adreno X1-85 (Lenovo Yoga Slim 7x, macOS 27.3 `26C60`)
+
+Same machine (`X1E-78-100`, 32 GB LPDDR5X-8448, AC power, performance mode, 3-run median; `gpu_microbench` locked at OPP11):
+
+| Measurement | Mode 1 (`NativeMetal V2`) | Mode 2 (`TurnipMetal` initial) | Mode 2 (`TurnipMetal` + 128-wide + `0057-v7`) | Change (vs initial / vs Mode 1) |
+| --- | ---: | ---: | ---: | :--- |
+| `BENCH_ALU_FP32` | 1.893 TFLOPS | 0.559 TFLOPS | **3.669 TFLOPS** (DCVS 3.673) | **6.56× / 1.94×** |
+| `BENCH_ALU_FP16` | 3.740 TFLOPS | 0.580 TFLOPS | **4.268 TFLOPS** (DCVS 4.274; `f16_u4_constbuf` 7.478) | **7.36× / +14.1%** |
+| `BENCH_BW_SCALAR` | 81.25 GB/s (peak 95.56) | 70.59 GB/s | **96.44 GB/s** (peak 99.40) | **+36.6% / +18.7%** |
+| `BENCH_BW_VEC4` | 84.03 GB/s (peak 95.83) | 68.51 GB/s | **93.86 GB/s** (peak 97.37) | **+37.0% / +11.7%** |
+| `BENCH_SGEMM_1024` | 97.21 GFLOPS | 80.81 GFLOPS | **82.29 GFLOPS** | +1.8% / −15.3% |
+| `BENCH_BLUR3K_6PASS` | 1.20 ms (835.5 FPS) | 1.08 ms (925.8 FPS) | **1.03 ms (968.6 FPS)** | **+4.6% / +15.9%** |
+| `BENCH_SUBMIT_SYNC_100` | 36.58 µs/submit | 27.70 µs/submit | **22.69 µs/submit** | **−18.1% / −38.0%** |
+| `BENCH_DISPATCH_INDEP_500` | 2.07 µs/dispatch | 2.03 µs/dispatch | **1.44 µs/dispatch** | **−29.1% / −30.4%** |
+| `BENCH_DISPATCH_RAW_500` | 1.97 µs/dispatch | 4.42 µs/dispatch | **3.61 µs/dispatch** | −18.3% / +83.2% |
+| Geekbench 7.1.2 Metal | 21,365 | 12,450 | **13,467** (13,474 / 13,467 / 13,313) | **+8.2% / −37.0%** |
+| Geekbench 7.1.2 OpenCL | 16,419 | 12 | **9,166** (9,196 / 9,157 / 9,166) | fixed from 12 / −44.2% |
+| `metal-conformance` / `pixel_regression` | — / 21/21 | 358/358 / 21/21 | **358/358 (0 fail) / 21/21 PASS** | 100% pass; `chk_f16_map` 16/16 exact |
+
+<sub>`0057-v7` combines A7XX compute-loop shared-register MAD avoidance, odd/even 2-bank 3-way conflict avoidance in `ir3_ra`, and pure-FP 2-const preheader hoisting with zero `xor.b` washing and zero register/wave-count regressions.</sub>
 
 ## Architecture
 
