@@ -27,6 +27,7 @@ struct TextureShape {
     MTLSize sizeOfLevel(NSUInteger level) const;
 };
 TextureShape shapeOf(MTLTextureDescriptor *);
+NSUInteger textureBufferBytes(MTLTextureDescriptor *);  // of the buffer that a texture buffer made without one shows
 
 @interface AdrenoTexture : AdrenoResource <MTLTextureSPI> {
 @public
@@ -40,6 +41,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
     NSUInteger _firstLevel, _firstSlice;               // in the image
     char *_Nullable _rows;                             // the texels, where the CPU has them in rows of _bytesPerRow
     NSUInteger _bytesPerRow;
+    bool _tenBit;                                      // a compressed '&BGA' surface: _format has more bits than the pixel format says
     bool _hostTransfer;                                // the CPU can reach the texels of _image
     bool _shadersWrite;                                // through slots of their own; else such writes are lost
     bool _copied;                                      // it or its second plane is a copy, see refreshIn: and writeBackIn:

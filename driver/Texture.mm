@@ -96,10 +96,16 @@ adreno::CodedRows::Layout layoutOf(const format::Coded &coded) {
     return coded.codes == format::Codes::ExtendedWords ? Layout::Words : Layout::Planes;
 }
 
+// What a compressed '&BGA' surface holds, see SurfacePixels.h. There is no such format with sRGB's curve.
+constexpr VkFormat tenBitFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+bool isTenBit(MTLPixelFormat pixelFormat, IOSurfaceRef surface) {
+    return pixelFormat == MTLPixelFormatBGRA8Unorm && IOSurfaceGetPixelFormat(surface) == '&BGA';
+}
+
 // Compressed, the pixels lie in the GPU's order of channels and not the surface's, so only the surface's own format shows them right.
 bool isOwnFormat(VkFormat format, IOSurfaceRef surface) {
     switch (IOSurfaceGetPixelFormat(surface)) {
-    case '&BGA': return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+    case '&BGA': return format == tenBitFormat;
     case '&w3r': return format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     default: return false;
     }
@@ -141,6 +147,8 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         .optimizedContents = descriptor.allowGPUOptimizedContents,
     };
 }
+
+NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descriptor.width * format::info(descriptor.pixelFormat).blockBytes; }
 
 @implementation AdrenoTexture {
     bool _ownsImage;
@@ -212,7 +220,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         .pPlaneLayouts = layout,
     };
     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
-    VkFormat twins[] = {_format, twin == _shape.pixelFormat ? _format : format::info(twin).format};
+    VkFormat twins[] = {_format, twin == _shape.pixelFormat || _tenBit ? _format : format::info(twin).format};
     // Atomic operations of 64 bits take such texels, but not compressed; Turnip knows them by this format.
     if (_shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic)) twins[1] = VK_FORMAT_R64_UINT;
     const VkImageFormatListCreateInfo list = {
@@ -395,12 +403,12 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     TextureShape shape = shapeOf(descriptor);
     const format::Coded *coded = format::coded(shape.pixelFormat);
     const format::Info &info = format::info(shape.pixelFormat);
-    const VkFormat format = coded ? coded->format : info.format;
-    const bool drawn = format != info.format && (shape.usage & written);              // as colours, see showColorsOf:second:
+    const bool compressed = pixels.flagsBytesPerRow, tenBit = compressed && isTenBit(shape.pixelFormat, ref);
+    const VkFormat format = coded ? coded->format : tenBit ? tenBitFormat : info.format;
+    const bool drawn = coded && format != info.format && (shape.usage & written);     // as colours, see showColorsOf:second:
     const NSUInteger texelBytes = coded ? coded->texelBytes : info.blockBytes, texelsPerBlock = coded ? 1 : info.blockWidth;
     const bool flat = shape.type == MTLTextureType2D || (shape.type == MTLTextureType2DArray && shape.layers == 1);
     const NSUInteger rowBytes = (shape.width + texelsPerBlock - 1) / texelsPerBlock * texelBytes;
-    const bool compressed = pixels.flagsBytesPerRow;
     const bool fits = compressed ? shape.width == IOSurfaceGetWidthOfPlane(ref, plane) && shape.height == IOSurfaceGetHeightOfPlane(ref, plane) &&
                                        isOwnFormat(format, ref)
                                  : pixels.bytesPerRow >= rowBytes && room >= pixels.bytesPerRow * (shape.height - 1) + rowBytes;
@@ -428,6 +436,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     _bytesPerRow = pixels.bytesPerRow;
     _bufferOffset = pixels.offset;
     _compressed = compressed;
+    _tenBit = tenBit;
     if (char *contents = static_cast<char *>(surface->_allocation.contents); contents && !compressed) _rows = contents + pixels.offset;
     if (drawn) return [self showColorsOf:*coded second:second] ? self : nil;
     if (coded) {
@@ -643,6 +652,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     _bytesPerRow = parent->_bytesPerRow;
     _texelBytes = parent->_texelBytes;
     _compressed = parent->_compressed;
+    if ((_tenBit = parent->_tenBit && shape.pixelFormat == parent->_shape.pixelFormat)) _format = parent->_format;
     _hostTransfer = parent->_hostTransfer;
     _sparse = parent->_sparse;
     const format::Coded *coded = parent->_codes ? format::coded(shape.pixelFormat) : nullptr;
@@ -795,6 +805,10 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (id<MTLBuffer>)buffer { return _buffer; }
 - (NSUInteger)bufferOffset { return _buffer ? _bufferOffset : 0; }
 - (NSUInteger)bufferBytesPerRow { return _buffer ? _bytesPerRow : 0; }
+- (void)makeAliasable {
+    [super makeAliasable];
+    if (_heap && !_parent) [_buffer makeAliasable];    // which has the place in the heap
+}
 - (IOSurfaceRef)iosurface { return _source ? _source.iosurface : super.iosurface; }
 - (NSUInteger)iosurfacePlane { return _plane; }
 - (BOOL)isDrawable { return self.iosurface != nil; }
