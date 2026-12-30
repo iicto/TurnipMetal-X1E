@@ -301,6 +301,26 @@ store i32 %v, ptr addrspace(1) %q
 '''
         self.assertEqual([40, 50, 40, -3], run(body, [40, 50, 60, -3], at=3))
 
+    def test_back_by_a_signed_four_bit_index(self):
+        body = '''%i = load i32, ptr addrspace(1) %b
+%n = trunc i32 %i to i4
+%d = sext i4 %n to i64
+%p = getelementptr i32, ptr addrspace(1) %b, i64 %d
+%v = load i32, ptr addrspace(1) %p
+store i32 %v, ptr addrspace(1) %b
+'''
+        self.assertEqual(40, run(body, [40, 15] + [0] * 14 + [99], at=1)[1])
+
+    def test_back_by_a_signed_one_bit_index(self):
+        body = '''%i = load i32, ptr addrspace(1) %b
+%flag = icmp ne i32 %i, 0
+%d = sext i1 %flag to i64
+%p = getelementptr i32, ptr addrspace(1) %b, i64 %d
+%v = load i32, ptr addrspace(1) %p
+store i32 %v, ptr addrspace(1) %b
+'''
+        self.assertEqual(40, run(body, [40, 1, 99], at=1)[1])
+
     def test_back_by_records_of_three_words(self):
         body = '''%i = load i32, ptr addrspace(1) %b
 %d = sext i32 %i to i64
