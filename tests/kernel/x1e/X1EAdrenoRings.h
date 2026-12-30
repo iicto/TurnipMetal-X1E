@@ -313,8 +313,8 @@ public:
                 pm4Type7(0x46u, 4u), fenceCtrl,
                 static_cast<uint32_t>(fAddr), static_cast<uint32_t>(fAddr >> 32), nextSeq,
                 pm4Type7(0x17u, 1u), 3u,              /* CP_THREAD_CONTROL BOTH */
-                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  /* CP_CONTEXT_SWITCH_YIELD (under IFPC off) */
                 pm4Type7(0x65u, 1u), 0x100u,          /* CP_SET_MARKER IFPC on */
+                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  /* CP_CONTEXT_SWITCH_YIELD (after IFPC on) */
             };
             emitLocked(ring, epilogue, 34u);
         } else {
@@ -636,13 +636,12 @@ private:
         const uint32_t usedDw = (rings_[r].wptr - rptr) & (kRingDwords - 1u);
         if ((kRingDwords - 1u) - usedDw < 16u)
             return;
-        const uint32_t yieldPkt[11] = {
+        const uint32_t yieldPkt[9] = {
             pm4Type7(0x17u, 1u), 3u,              /* CP_THREAD_CONTROL BOTH */
-            pm4Type7(0x65u, 1u), 0x101u,          /* CP_SET_MARKER IFPC off */
-            pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  /* CP_CONTEXT_SWITCH_YIELD */
             pm4Type7(0x65u, 1u), 0x100u,          /* CP_SET_MARKER IFPC on */
+            pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,  /* CP_CONTEXT_SWITCH_YIELD */
         };
-        emitLocked(r, yieldPkt, 11u);
+        emitLocked(r, yieldPkt, 9u);
         if (ops_.barrier)
             ops_.barrier(ops_.context);
         if (ops_.writeWptr)
