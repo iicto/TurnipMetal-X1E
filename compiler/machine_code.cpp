@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 
 #include "tu_descriptor_set.h"
@@ -46,11 +47,77 @@ bool fromRecord(nir_def *slot) {
            (nir_intrinsic_access(nir_instr_as_intrinsic(nir_def_instr(scalar.def))) & ACCESS_CAN_SPECULATE);
 }
 
+// Conservative uniformity check for descriptor heap slots so Turnip/ir3 can drop redundant non_uniform flags (getone/waterfall).
+bool isUniformSlot(nir_def *def, std::unordered_map<nir_def *, bool> &memo) {
+    if (auto it = memo.find(def); it != memo.end()) return it->second;
+    memo.emplace(def, false);
+    if (!def->divergent) {
+        memo[def] = true;
+        return true;
+    }
+    bool uniform = false;
+    auto *instr = nir_def_instr(def);
+    switch (instr->type) {
+    case nir_instr_type_load_const:
+        uniform = true;
+        break;
+    case nir_instr_type_deref: {
+        auto *d = nir_instr_as_deref(instr);
+        if (d->deref_type == nir_deref_type_var)
+            uniform = !nir_deref_mode_is_one_of(d, nir_var_function_temp | nir_var_shader_temp);
+        else if (d->deref_type == nir_deref_type_cast || d->deref_type == nir_deref_type_struct)
+            uniform = isUniformSlot(d->parent.ssa, memo);
+        else if (d->deref_type == nir_deref_type_array || d->deref_type == nir_deref_type_ptr_as_array)
+            uniform = isUniformSlot(d->parent.ssa, memo) && isUniformSlot(d->arr.index.ssa, memo);
+        break;
+    }
+    case nir_instr_type_intrinsic: {
+        auto *intr = nir_instr_as_intrinsic(instr);
+        if (intr->intrinsic == nir_intrinsic_load_push_constant || intr->intrinsic == nir_intrinsic_load_ubo ||
+            intr->intrinsic == nir_intrinsic_load_constant) {
+            uniform = true;
+            for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; ++i)
+                if (!isUniformSlot(intr->src[i].ssa, memo)) {
+                    uniform = false;
+                    break;
+                }
+        } else if (intr->intrinsic == nir_intrinsic_load_deref &&
+                   (nir_intrinsic_access(intr) & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) == (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+            uniform = isUniformSlot(intr->src[0].ssa, memo);
+        }
+        break;
+    }
+    case nir_instr_type_alu: {
+        auto *alu = nir_instr_as_alu(instr);
+        switch (alu->op) {
+        case nir_op_fddx: case nir_op_fddy: case nir_op_fddx_fine: case nir_op_fddy_fine:
+        case nir_op_fddx_coarse: case nir_op_fddy_coarse:
+            uniform = false;
+            break;
+        default:
+            uniform = true;
+            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+                if (!isUniformSlot(alu->src[i].src.ssa, memo)) {
+                    uniform = false;
+                    break;
+                }
+            break;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    memo[def] = uniform;
+    return uniform;
+}
+
 nir_def *descriptor(nir_builder *b, nir_def *slot) {
     return nir_bindless_resource_ir3(b, 32, slot, .desc_set = 0, .access = fromRecord(slot) ? ACCESS_CAN_SPECULATE : gl_access_qualifier(0));
 }
 
-bool useDescriptors(nir_builder *b, nir_instr *instruction, void *) {
+bool useDescriptors(nir_builder *b, nir_instr *instruction, void *data) {
+    auto &memo = *static_cast<std::unordered_map<nir_def *, bool> *>(data);
     b->cursor = nir_before_instr(instruction);
     if (instruction->type == nir_instr_type_tex) {
         auto *tex = nir_instr_as_tex(instruction);
@@ -58,6 +125,10 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *) {
         for (unsigned i = 0; i < tex->num_srcs; ++i) {
             const auto kind = tex->src[i].src_type;
             if (kind != nir_tex_src_texture_heap_offset && kind != nir_tex_src_sampler_heap_offset) continue;
+            if (isUniformSlot(tex->src[i].src.ssa, memo)) {
+                if (kind == nir_tex_src_texture_heap_offset) tex->texture_non_uniform = false;
+                else tex->sampler_non_uniform = false;
+            }
             nir_src_rewrite(&tex->src[i].src, descriptor(b, tex->src[i].src.ssa));
             tex->src[i].src_type = kind == nir_tex_src_texture_heap_offset ? nir_tex_src_texture_handle : nir_tex_src_sampler_handle;
             progress = true;
@@ -69,6 +140,8 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *) {
     switch (image->intrinsic) {
     case nir_intrinsic_image_heap_load: case nir_intrinsic_image_heap_sparse_load: case nir_intrinsic_image_heap_store: case nir_intrinsic_image_heap_atomic:
     case nir_intrinsic_image_heap_atomic_swap:
+        if (isUniformSlot(image->src[0].ssa, memo))
+            nir_intrinsic_set_access(image, gl_access_qualifier(nir_intrinsic_access(image) & ~ACCESS_NON_UNIFORM));
         nir_rewrite_image_intrinsic(image, descriptor(b, image->src[0].ssa), nir_image_intrinsic_type_bindless);
         return true;
     case nir_intrinsic_image_load: case nir_intrinsic_image_store:         // of an attachment
@@ -167,7 +240,9 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
         s->info.max_subgroup_size = k.real_wavesize == IR3_SINGLE_OR_DOUBLE ? doubleWidth : width;
         if (requestedWidth) splitWaves(s, width, requestedWidth);
         if (which == MESA_SHADER_COMPUTE) orderThreads(s);
-        NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, nullptr);
+        nir_divergence_analysis(s);
+        std::unordered_map<nir_def *, bool> uniformMemo;
+        NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, &uniformMemo);
         tu_preprocess_nir(&compiler, s, &k);
     }
 

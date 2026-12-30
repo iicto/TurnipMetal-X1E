@@ -421,8 +421,17 @@ Value barrier(const Call &c) {
     const bool ordered = c.count() == 3;
     const unsigned scopeIndex = ordered ? 2 : 1;
     auto *scopeConst = dyn_cast<llvm::ConstantInt>(c.operand(scopeIndex));
-    auto *flagsConst = ordered ? dyn_cast<llvm::ConstantInt>(c.operand(0)) : nullptr;
-    auto modes = memories(c, flagsConst ? flagsConst->getZExtValue() : 1 | 2 | 4);
+    auto *rawFlags = dyn_cast<llvm::ConstantInt>(c.operand(0));
+    uint64_t flagBits = 1 | 2 | 4;
+    if (rawFlags) {
+        if (ordered || c.t.entry.isMetal) {
+            flagBits = rawFlags->getZExtValue();
+        } else if (c.t.entry.isOpenCL) {
+            const uint64_t clFlags = rawFlags->getZExtValue();
+            flagBits = ((clFlags & 1u) ? 2u : 0u) | ((clFlags & 2u) ? 1u : 0u) | ((clFlags & 4u) ? 4u : 0u) | (clFlags & ~7ull);
+        }
+    }
+    auto modes = memories(c, flagBits);
     if (scopeConst) {
         const uint64_t scope = scopeConst->getZExtValue();
         const bool simdgroup = ordered ? c.name.starts_with("simdgroup") : scope == 4;

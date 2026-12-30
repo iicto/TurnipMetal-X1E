@@ -218,6 +218,11 @@ EntryPoint readEntryPoint(llvm::Module &module, std::string &called) {
     if (!found) throw Refusal("The module has no function of a stage");
     entry.function = definedBy(found);
     if (!entry.function) throw Refusal("The entry point has no body");
+    if (auto *langMeta = module.getNamedMetadata("air.language_version"); langMeta && langMeta->getNumOperands()) {
+        const auto lang = stringOf(operandOf(langMeta->getOperand(0), 0));
+        if (lang == "OpenCL") entry.isOpenCL = true;
+        else if (lang == "Metal") entry.isMetal = true;
+    }
     called = entry.function->getName();
     readInterface(found, entry.function, entry.outputs, entry.inputs);
     for (auto &operand : nodeOf(operandOf(found, 2))->operands())

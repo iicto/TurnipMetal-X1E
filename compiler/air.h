@@ -69,6 +69,7 @@ struct EntryPoint {
     std::vector<std::optional<Item>> outputs;          // by member of the returned structure; empty where absent
     llvm::MapVector<const llvm::Value *, shader::SamplerState> samplers;         // constexpr samplers
     bool earlyFragmentTests = false;
+    bool isOpenCL = false, isMetal = false;
     uint16_t threads[3] = {};                          // [[required_threads_per_threadgroup]]
     unsigned maxTotalThreads = 0;                      // [[max_total_threads_per_threadgroup]]
     unsigned patchVertices = 0;                        // post-tessellation vertex functions: 3 or 4, of the domain
