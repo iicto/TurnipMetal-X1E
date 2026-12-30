@@ -98,6 +98,9 @@ class StageArguments;
     uint8_t _divParamCount;
     uint8_t _tpgSpecFlags;
     bool _hasDivSpecs;
+    uint32_t _noIsamBuffers;
+    uint16_t _ir3Regs, _ir3Instrs, _ir3PvtBytes;
+    uint8_t _ir3MaxWaves;
     const shader::KernelPipeline *_Nullable _forCommands;               // how those of indirect command buffers bind it, if they may
     MTLComputePipelineReflection *_Nullable _reflection;                // when Metal 4 was asked for it
 }
@@ -108,6 +111,7 @@ class StageArguments;
 - (nullable AdrenoComputePipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(Recording &)recording;
 - (nullable AdrenoComputePipeline *)pipelineForThreadgroup:(MTLSize)size in:(Recording &)recording;
 - (AdrenoComputePipeline *)pipelineForDivSpecs:(const StageArguments &)arguments in:(Recording &)recording;
+- (nullable AdrenoComputePipeline *)pipelineForNoIsamBuffers:(uint32_t)mask in:(Recording &)recording;
 - (nullable AdrenoComputePipeline *)pipelineForCommandsIn:(Recording &)recording;           // with _forCommands
 - (bool)takesThreadgroup:(MTLSize)size;                // as it is
 @end

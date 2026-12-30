@@ -87,9 +87,9 @@ bool matchRecordAddress(nir_def *d, int depth = 0) {
     if (!ins) return false;
     if (ins->type == nir_instr_type_intrinsic) {
         const auto *intr = nir_instr_as_intrinsic(ins);
-        if (intr->intrinsic == nir_intrinsic_load_push_constant) {
-            return nir_intrinsic_base(intr) == shader::recordAddressOffset(shader::Stage::Compute) &&
-                   nir_src_is_const(intr->src[0]) && nir_src_as_uint(intr->src[0]) == 0;
+        if (intr->intrinsic == nir_intrinsic_load_push_constant && nir_src_is_const(intr->src[0])) {
+            const uint64_t off = uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[0]);
+            return off == shader::recordAddressOffset(shader::Stage::Compute);
         }
         return false;
     }
@@ -105,23 +105,60 @@ bool matchRecordAddress(nir_def *d, int depth = 0) {
     return false;
 }
 
+bool matchRecordAddrPlusOffset(nir_def *d, uint64_t &outOff, int depth = 0) {
+    if (!d || depth > 8) return false;
+    if (matchRecordAddress(d, depth)) {
+        outOff = 0;
+        return true;
+    }
+    nir_instr *ins = nir_def_instr(d);
+    if (!ins || ins->type != nir_instr_type_alu) return false;
+    const auto *alu = nir_instr_as_alu(ins);
+    if (alu->op == nir_op_mov) return matchRecordAddrPlusOffset(alu->src[0].src.ssa, outOff, depth + 1);
+    if (alu->op == nir_op_iadd) {
+        uint64_t baseOff = 0;
+        if (nir_src_is_const(alu->src[1].src) && matchRecordAddrPlusOffset(alu->src[0].src.ssa, baseOff, depth + 1)) {
+            outOff = baseOff + nir_src_as_uint(alu->src[1].src);
+            return true;
+        }
+        if (nir_src_is_const(alu->src[0].src) && matchRecordAddrPlusOffset(alu->src[1].src.ssa, baseOff, depth + 1)) {
+            outOff = baseOff + nir_src_as_uint(alu->src[0].src);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool matchRecordLoadByteOffset(const nir_intrinsic_instr *intr, uint32_t &outByteOff) {
+    if (intr->intrinsic == nir_intrinsic_load_global_offset && nir_src_is_const(intr->src[1])) {
+        uint64_t addrOff = 0;
+        if (!matchRecordAddrPlusOffset(intr->src[0].ssa, addrOff)) return false;
+        const uint32_t shift = nir_intrinsic_offset_shift(intr);
+        const uint64_t off = addrOff + ((uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[1])) << shift);
+        if (off <= UINT32_MAX) {
+            outByteOff = uint32_t(off);
+            return true;
+        }
+        return false;
+    }
+    if (intr->intrinsic == nir_intrinsic_load_global) {
+        uint64_t addrOff = 0;
+        if (!matchRecordAddrPlusOffset(intr->src[0].ssa, addrOff)) return false;
+        if (addrOff <= UINT32_MAX) {
+            outByteOff = uint32_t(addrOff);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool matchRecordWordOffset(nir_def *d, uint32_t &outByteOff, int depth = 0) {
     if (!d || depth > 8) return false;
     nir_instr *ins = nir_def_instr(d);
     if (!ins) return false;
     if (ins->type == nir_instr_type_intrinsic) {
         const auto *intr = nir_instr_as_intrinsic(ins);
-        if (intr->intrinsic == nir_intrinsic_load_global_offset &&
-            matchRecordAddress(intr->src[0].ssa, depth + 1) &&
-            nir_src_is_const(intr->src[1])) {
-            const uint32_t shift = nir_intrinsic_offset_shift(intr);
-            const uint64_t off = (uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[1])) << shift;
-            if (off <= UINT32_MAX) {
-                outByteOff = uint32_t(off);
-                return true;
-            }
-        }
-        return false;
+        return matchRecordLoadByteOffset(intr, outByteOff);
     }
     if (ins->type != nir_instr_type_alu) return false;
     const auto *alu = nir_instr_as_alu(ins);
@@ -154,21 +191,12 @@ bool extractRecordBufferSlot(nir_def *addr, const shader::Arguments &args, uint3
     if (!ins) return false;
     if (ins->type == nir_instr_type_intrinsic) {
         const auto *intr = nir_instr_as_intrinsic(ins);
-        if (intr->intrinsic == nir_intrinsic_load_global_offset &&
-            intr->def.bit_size == 32 && intr->def.num_components == 2 &&
-            matchRecordAddress(intr->src[0].ssa, depth + 1) &&
-            nir_src_is_const(intr->src[1])) {
-            const uint32_t shift = nir_intrinsic_offset_shift(intr);
-            const uint64_t off = (uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[1])) << shift;
-            if (off <= UINT32_MAX && slotForRecordOffset(args, uint32_t(off), outSlot)) return true;
-        }
-        if (intr->intrinsic == nir_intrinsic_load_global_offset &&
-            intr->def.bit_size == 64 && intr->def.num_components == 1 &&
-            matchRecordAddress(intr->src[0].ssa, depth + 1) &&
-            nir_src_is_const(intr->src[1])) {
-            const uint32_t shift = nir_intrinsic_offset_shift(intr);
-            const uint64_t off = (uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[1])) << shift;
-            if (off <= UINT32_MAX && slotForRecordOffset(args, uint32_t(off), outSlot)) return true;
+        uint32_t off = 0;
+        if ((intr->intrinsic == nir_intrinsic_load_global_offset || intr->intrinsic == nir_intrinsic_load_global) &&
+            ((intr->def.bit_size == 32 && intr->def.num_components == 2) ||
+             (intr->def.bit_size == 64 && intr->def.num_components == 1)) &&
+            matchRecordLoadByteOffset(intr, off) && slotForRecordOffset(args, off, outSlot)) {
+            return true;
         }
         return false;
     }
@@ -183,13 +211,11 @@ bool extractRecordBufferSlot(nir_def *addr, const shader::Arguments &args, uint3
         nir_instr *vi = nir_def_instr(vec);
         if (vi && vi->type == nir_instr_type_intrinsic) {
             const auto *intr = nir_instr_as_intrinsic(vi);
-            if (intr->intrinsic == nir_intrinsic_load_global_offset &&
+            uint32_t off = 0;
+            if ((intr->intrinsic == nir_intrinsic_load_global_offset || intr->intrinsic == nir_intrinsic_load_global) &&
                 intr->def.bit_size == 32 && intr->def.num_components == 2 &&
-                matchRecordAddress(intr->src[0].ssa, depth + 1) &&
-                nir_src_is_const(intr->src[1])) {
-                const uint32_t shift = nir_intrinsic_offset_shift(intr);
-                const uint64_t off = (uint64_t(nir_intrinsic_base(intr)) + nir_src_as_uint(intr->src[1])) << shift;
-                if (off <= UINT32_MAX && slotForRecordOffset(args, uint32_t(off), outSlot)) return true;
+                matchRecordLoadByteOffset(intr, off) && slotForRecordOffset(args, off, outSlot)) {
+                return true;
             }
         }
         if (vi && vi->type == nir_instr_type_alu) {
@@ -292,8 +318,29 @@ WriteSummary scanBufferWrites(nir_shader *nir, const shader::Arguments &args) {
 
 // 1. 常量除数特化与反射 + workgroup_size 相关除数/循环标志反射
 void applyAndReflectDivSpecs(nir_shader *nir, const shader::CompileKey &key, shader::CompiledStage &stage) {
-    if (envDisabled("TURNIP_DISABLE_UBO_DIV_SPEC")) return;
     if (nir->info.stage != MESA_SHADER_COMPUTE) return;
+
+    // 统一标记计算着色器是否包含循环（供 CS-TPG-SPEC 判定复杂度）
+    nir_foreach_function_impl(impl, nir) {
+        std::vector<nir_loop *> allLoops;
+        collectLoopsInCfList(&impl->body, allLoops, false);
+        if (!allLoops.empty()) {
+            stage.tpgSpecFlags |= shader::tpgSpecHasLoop;
+            break;
+        }
+    }
+
+    if (envDisabled("TURNIP_DISABLE_UBO_DIV_SPEC")) return;
+
+    // 统一标记计算着色器是否包含循环（供 CS-TPG-SPEC 判定复杂度）
+    nir_foreach_function_impl(impl, nir) {
+        std::vector<nir_loop *> allLoops;
+        collectLoopsInCfList(&impl->body, allLoops, false);
+        if (!allLoops.empty()) {
+            stage.tpgSpecFlags |= shader::tpgSpecHasLoop;
+            break;
+        }
+    }
 
     // 反射可变工作组大小是否参与除法或循环控制（供 CS-TPG-SPEC 使用）
     if (nir->info.workgroup_size_variable) {
@@ -404,12 +451,26 @@ void applyAndReflectDivSpecs(nir_shader *nir, const shader::CompileKey &key, sha
                 nir_foreach_instr_safe(instr, block) {
                     if (instr->type != nir_instr_type_intrinsic) continue;
                     auto *intr = nir_instr_as_intrinsic(instr);
-                    if (intr->intrinsic != nir_intrinsic_load_global_offset) continue;
+                    if (intr->intrinsic != nir_intrinsic_load_global_offset &&
+                        intr->intrinsic != nir_intrinsic_load_global) continue;
                     if (intr->def.bit_size != 32u || intr->def.num_components > 4u) continue;
                     uint32_t slot = 0, baseOff = 0;
                     if (!extractRecordBufferSlot(intr->src[0].ssa, stage.arguments, slot) || slot >= 31u) continue;
                     if ((ws.writtenSlots & (1u << slot)) != 0u) continue;
-                    if (!computeGlobalOffsetBytes(intr, baseOff)) continue;
+                    if (intr->intrinsic == nir_intrinsic_load_global_offset) {
+                        if (!computeGlobalOffsetBytes(intr, baseOff)) continue;
+                    } else {
+                        nir_def *addr = intr->src[0].ssa;
+                        nir_instr *ains = nir_def_instr(addr);
+                        uint64_t constOff = 0;
+                        if (ains && ains->type == nir_instr_type_alu && nir_instr_as_alu(ains)->op == nir_op_iadd) {
+                            const auto *alu = nir_instr_as_alu(ains);
+                            if (nir_src_is_const(alu->src[1].src)) constOff = nir_src_as_uint(alu->src[1].src);
+                            else if (nir_src_is_const(alu->src[0].src)) constOff = nir_src_as_uint(alu->src[0].src);
+                        }
+                        if (constOff > 4092ULL) continue;
+                        baseOff = uint32_t(constOff);
+                    }
 
                     const uint32_t nc = intr->def.num_components;
                     bool anyHit = false;
@@ -490,12 +551,30 @@ void applyAndReflectDivSpecs(nir_shader *nir, const shader::CompileKey &key, sha
             if (!ins) continue;
             if (ins->type == nir_instr_type_intrinsic) {
                 const auto *intr = nir_instr_as_intrinsic(ins);
-                if (intr->intrinsic == nir_intrinsic_load_global_offset) {
+                if (intr->intrinsic == nir_intrinsic_load_global_offset || intr->intrinsic == nir_intrinsic_load_global) {
                     uint32_t slot = 0, baseOff = 0;
                     if (extractRecordBufferSlot(intr->src[0].ssa, stage.arguments, slot) && slot < 31u &&
-                        (ws.writtenSlots & (1u << slot)) == 0u && computeGlobalOffsetBytes(intr, baseOff)) {
-                        const uint32_t off = baseOff + cur.comp * 4u;
-                        if (off <= 4092u) found.push_back({slot, off});
+                        (ws.writtenSlots & (1u << slot)) == 0u) {
+                        if (intr->intrinsic == nir_intrinsic_load_global_offset) {
+                            if (computeGlobalOffsetBytes(intr, baseOff)) {
+                                const uint32_t off = baseOff + cur.comp * 4u;
+                                if (off <= 4092u) found.push_back({slot, off});
+                            }
+                        } else {
+                            // 尝试从 load_global 的 addr = base + constOff 提取偏移
+                            nir_def *addr = intr->src[0].ssa;
+                            nir_instr *ains = nir_def_instr(addr);
+                            uint64_t constOff = 0;
+                            if (ains && ains->type == nir_instr_type_alu && nir_instr_as_alu(ains)->op == nir_op_iadd) {
+                                const auto *alu = nir_instr_as_alu(ains);
+                                if (nir_src_is_const(alu->src[1].src)) constOff = nir_src_as_uint(alu->src[1].src);
+                                else if (nir_src_is_const(alu->src[0].src)) constOff = nir_src_as_uint(alu->src[0].src);
+                            }
+                            if (constOff <= 4092ULL) {
+                                const uint32_t off = uint32_t(constOff) + cur.comp * 4u;
+                                if (off <= 4092u) found.push_back({slot, off});
+                            }
+                        }
                     }
                 }
             } else if (ins->type == nir_instr_type_alu) {
@@ -587,6 +666,288 @@ void applyAndReflectDivSpecs(nir_shader *nir, const shader::CompileKey &key, sha
     for (uint32_t i = 0; i < ranked.size(); ++i) {
         stage.divParams[i] = {uint16_t(ranked[i].off), uint8_t(ranked[i].slot), 1u};
     }
+}
+
+// 1.5 将确定只读且所有派生地址均能安全降级为 32-bit 偏移的 buffer slot 提升为 bindless load_ssbo（走 TPL1 L1 isam.v）
+bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key, shader::CompiledStage &stage) {
+    if (envDisabled("TURNIP_DISABLE_RO_SSBO_ISAM")) return false;
+    if (nir->info.stage != MESA_SHADER_COMPUTE || stage.arguments.buffersApart) return false;
+    const WriteSummary ws = scanBufferWrites(nir, stage.arguments);
+    if (ws.hasDeviceBarrier || ws.hasUnknownWrite) return false;
+
+    // 检查是否可安全将一个 64-bit iadd 的 delta 转为 32-bit 字节偏移表达式
+    auto extractDelta32 = [&](nir_builder &b, nir_def *delta, bool emit, nir_def *&outOff32) -> bool {
+        if (!delta || delta->bit_size != 64u || delta->num_components != 1u) return false;
+        nir_instr *ins = nir_def_instr(delta);
+        if (!ins) return false;
+        if (ins->type == nir_instr_type_load_const) {
+            const uint64_t c = nir_instr_as_load_const(ins)->value[0].u64;
+            if (c > 0x7FFFFFFFULL) return false;
+            if (emit) outOff32 = nir_imm_int(&b, uint32_t(c));
+            return true;
+        }
+        if (ins->type != nir_instr_type_alu) return false;
+        const auto *alu = nir_instr_as_alu(ins);
+        if (alu->op == nir_op_u2u64 || alu->op == nir_op_i2i64) {
+            nir_def *s = alu->src[0].src.ssa;
+            if (s->bit_size == 32u && s->num_components == 1u) {
+                if (emit) outOff32 = s;
+                return true;
+            }
+            return false;
+        }
+        if (alu->op == nir_op_pack_64_2x32_split) {
+            nir_def *lo = alu->src[0].src.ssa;
+            nir_def *hi = alu->src[1].src.ssa;
+            if (lo->bit_size != 32u || hi->bit_size != 32u) return false;
+            if (nir_def_instr(hi)->type == nir_instr_type_load_const &&
+                nir_instr_as_load_const(nir_def_instr(hi))->value[0].u32 == 0u) {
+                if (emit) outOff32 = lo;
+                return true;
+            }
+            if (nir_def_instr(hi)->type == nir_instr_type_alu &&
+                nir_instr_as_alu(nir_def_instr(hi))->op == nir_op_ishr) {
+                if (emit) outOff32 = lo;
+                return true;
+            }
+            return false;
+        }
+        if (alu->op == nir_op_imul) {
+            nir_def *a = alu->src[0].src.ssa, *c = alu->src[1].src.ssa;
+            nir_def *var = nullptr;
+            uint64_t stride = 0;
+            if (nir_def_instr(c)->type == nir_instr_type_load_const) {
+                stride = nir_instr_as_load_const(nir_def_instr(c))->value[0].u64;
+                var = a;
+            } else if (nir_def_instr(a)->type == nir_instr_type_load_const) {
+                stride = nir_instr_as_load_const(nir_def_instr(a))->value[0].u64;
+                var = c;
+            }
+            if (var && stride <= 0x7FFFFFFFULL) {
+                nir_instr *vi = nir_def_instr(var);
+                if (vi && vi->type == nir_instr_type_alu &&
+                    (nir_instr_as_alu(vi)->op == nir_op_u2u64 || nir_instr_as_alu(vi)->op == nir_op_i2i64) &&
+                    nir_instr_as_alu(vi)->src[0].src.ssa->bit_size == 32u) {
+                    if (emit) {
+                        nir_def *idx32 = nir_instr_as_alu(vi)->src[0].src.ssa;
+                        outOff32 = stride == 1u ? idx32 : nir_imul_imm(&b, idx32, uint32_t(stride));
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    struct RecordLoadInfo {
+        nir_def *basePtr;              // 64-bit pointer def (pack_64_2x32 or load_global_offset/load_global 64-bit)
+        nir_intrinsic_instr *recLoad;  // 原始读取 record 槽位的指令
+        bool isVec2x32;
+    };
+
+    auto matchSlotBaseLoad = [&](nir_instr *ins, uint32_t targetByteOff, RecordLoadInfo &out) -> bool {
+        if (ins->type == nir_instr_type_intrinsic) {
+            auto *intr = nir_instr_as_intrinsic(ins);
+            uint32_t off = 0;
+            if ((intr->intrinsic == nir_intrinsic_load_global_offset || intr->intrinsic == nir_intrinsic_load_global) &&
+                intr->def.bit_size == 64u && intr->def.num_components == 1u &&
+                matchRecordLoadByteOffset(intr, off) && off == targetByteOff) {
+                out = {&intr->def, intr, false};
+                return true;
+            }
+            return false;
+        }
+        if (ins->type == nir_instr_type_alu) {
+            auto *alu = nir_instr_as_alu(ins);
+            if (alu->op == nir_op_pack_64_2x32) {
+                nir_instr *vi = nir_def_instr(alu->src[0].src.ssa);
+                if (vi && vi->type == nir_instr_type_intrinsic) {
+                    auto *intr = nir_instr_as_intrinsic(vi);
+                    uint32_t off = 0;
+                    if ((intr->intrinsic == nir_intrinsic_load_global_offset || intr->intrinsic == nir_intrinsic_load_global) &&
+                        intr->def.bit_size == 32u && intr->def.num_components == 2u &&
+                        matchRecordLoadByteOffset(intr, off) && off == targetByteOff) {
+                        out = {&alu->def, intr, true};
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    struct TermLoad {
+        nir_intrinsic_instr *intr;
+        std::vector<nir_def *> deltas;  // 沿指针链累加的 64-bit delta 表达式
+    };
+
+    bool anyPromoted = false;
+    uint32_t candidateMask = stage.arguments.buffers & ~ws.writtenSlots & ~key.noIsamBuffers;
+    while (candidateMask) {
+        const uint32_t slot = uint32_t(__builtin_ctz(candidateMask));
+        candidateMask &= candidateMask - 1u;
+        if (slot >= 31u) continue;
+        const uint32_t recOff = stage.arguments.bufferOffset(slot);
+
+        std::vector<RecordLoadInfo> bases;
+        nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(blk, impl) {
+                nir_foreach_instr(ins, blk) {
+                    RecordLoadInfo info{};
+                    if (matchSlotBaseLoad(ins, recOff, info)) {
+                        bases.push_back(info);
+                    }
+                }
+            }
+        }
+        if (bases.empty()) continue;
+
+        // 对全部 basePtr 做传递 use 安全性验证
+        bool slotSafe = true;
+        std::vector<std::pair<RecordLoadInfo, std::vector<TermLoad>>> plan;
+        for (const auto &base : bases) {
+            struct Work {
+                nir_def *ptr;
+                std::vector<nir_def *> deltas;
+            };
+            std::vector<Work> q;
+            std::vector<TermLoad> terms;
+            std::unordered_set<const nir_def *> visited;
+            q.push_back({base.basePtr, {}});
+            visited.insert(base.basePtr);
+
+            nir_builder dummy{};
+            for (size_t qi = 0; qi < q.size() && slotSafe; ++qi) {
+                if (q.size() > 128u || terms.size() > 128u) {
+                    slotSafe = false;
+                    break;
+                }
+                const Work cur = q[qi];
+                nir_foreach_use_including_if(u, cur.ptr) {
+                    if (nir_src_is_if(u)) { slotSafe = false; break; }
+                    nir_instr *uinc = nir_src_use_instr(u);
+                    if (!uinc) { slotSafe = false; break; }
+                    if (uinc->type == nir_instr_type_alu) {
+                        auto *ualu = nir_instr_as_alu(uinc);
+                        if (ualu->op == nir_op_mov && ualu->def.bit_size == 64u && ualu->def.num_components == 1u) {
+                            if (visited.insert(&ualu->def).second) q.push_back({&ualu->def, cur.deltas});
+                            continue;
+                        }
+                        if (ualu->op == nir_op_iadd && ualu->def.bit_size == 64u && ualu->def.num_components == 1u) {
+                            nir_def *delta = nullptr;
+                            if (ualu->src[0].src.ssa == cur.ptr && ualu->src[1].src.ssa != cur.ptr) delta = ualu->src[1].src.ssa;
+                            else if (ualu->src[1].src.ssa == cur.ptr && ualu->src[0].src.ssa != cur.ptr) delta = ualu->src[0].src.ssa;
+                            nir_def *tmpOff = nullptr;
+                            if (!delta || !extractDelta32(dummy, delta, false, tmpOff)) {
+                                slotSafe = false;
+                                break;
+                            }
+                            if (visited.insert(&ualu->def).second) {
+                                auto nd = cur.deltas;
+                                nd.push_back(delta);
+                                q.push_back({&ualu->def, std::move(nd)});
+                            }
+                            continue;
+                        }
+                        slotSafe = false;
+                        break;
+                    }
+                    if (uinc->type == nir_instr_type_intrinsic) {
+                        auto *uintr = nir_instr_as_intrinsic(uinc);
+                        if ((uintr->intrinsic == nir_intrinsic_load_global_offset ||
+                             uintr->intrinsic == nir_intrinsic_load_global) &&
+                            u == &uintr->src[0]) {
+                            const unsigned bs = uintr->def.bit_size;
+                            const unsigned nc = uintr->def.num_components;
+                            const unsigned alignBytes = bs / 8u;
+                            if ((bs != 16u && bs != 32u) || nc < 1u || nc > 4u ||
+                                nir_intrinsic_align_mul(uintr) < alignBytes ||
+                                (nir_intrinsic_align_offset(uintr) % alignBytes) != 0u) {
+                                slotSafe = false;
+                                break;
+                            }
+                            if (uintr->intrinsic == nir_intrinsic_load_global_offset) {
+                                const uint32_t shift = nir_intrinsic_offset_shift(uintr);
+                                if (shift > 4u || !uintr->src[1].ssa || uintr->src[1].ssa->bit_size != 32u) {
+                                    slotSafe = false;
+                                    break;
+                                }
+                            }
+                            terms.push_back({uintr, cur.deltas});
+                            continue;
+                        }
+                    }
+                    slotSafe = false;
+                    break;
+                }
+            }
+            if (!slotSafe || terms.empty()) {
+                slotSafe = false;
+                break;
+            }
+            plan.push_back({base, std::move(terms)});
+        }
+        if (!slotSafe || plan.empty()) continue;
+
+        // 执行改写：record 槽位低 32 位为 heapSlot，高 32 位为 baseByteOff
+        stage.arguments.isamBuffers |= (1u << slot);
+        for (auto &item : plan) {
+            nir_function_impl *impl = nir_cf_node_get_function(&item.first.recLoad->instr.block->cf_node);
+            nir_builder b = nir_builder_at(nir_after_instr(&item.first.recLoad->instr));
+            nir_def *heapSlot = nullptr;
+            nir_def *baseByteOff = nullptr;
+            if (item.first.isVec2x32) {
+                heapSlot = nir_channel(&b, &item.first.recLoad->def, 0);
+                baseByteOff = nir_channel(&b, &item.first.recLoad->def, 1);
+            } else {
+                heapSlot = nir_unpack_64_2x32_split_x(&b, &item.first.recLoad->def);
+                baseByteOff = nir_unpack_64_2x32_split_y(&b, &item.first.recLoad->def);
+            }
+            nir_def *ssboRef = nir_vec2(&b, nir_imm_int(&b, 0), heapSlot);
+
+            for (auto &term : item.second) {
+                auto *intr = term.intr;
+                b.cursor = nir_before_instr(&intr->instr);
+                nir_def *totalOff = baseByteOff;
+                for (nir_def *delta : term.deltas) {
+                    nir_def *d32 = nullptr;
+                    (void)extractDelta32(b, delta, true, d32);
+                    if (d32) totalOff = nir_iadd(&b, totalOff, d32);
+                }
+                if (intr->intrinsic == nir_intrinsic_load_global_offset) {
+                    const uint32_t shift = nir_intrinsic_offset_shift(intr);
+                    const uint32_t baseImm = uint32_t(nir_intrinsic_base(intr));
+                    nir_def *idxOff = intr->src[1].ssa;
+                    if (nir_src_is_const(intr->src[1])) {
+                        const uint64_t imm = (uint64_t(baseImm) + nir_src_as_uint(intr->src[1])) << shift;
+                        if (imm != 0u) totalOff = nir_iadd_imm(&b, totalOff, uint32_t(imm));
+                    } else {
+                        if (baseImm != 0u) idxOff = nir_iadd_imm(&b, idxOff, baseImm);
+                        if (shift != 0u) idxOff = nir_ishl_imm(&b, idxOff, shift);
+                        totalOff = nir_iadd(&b, totalOff, idxOff);
+                    }
+                }
+                const auto acc = gl_access_qualifier(nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                nir_def *rep = nir_load_ssbo(&b, intr->def.num_components, intr->def.bit_size,
+                                             ssboRef, totalOff,
+                                             .access = acc,
+                                             .align_mul = nir_intrinsic_align_mul(intr),
+                                             .align_offset = nir_intrinsic_align_offset(intr));
+                nir_def_rewrite_uses(&intr->def, rep);
+                nir_instr_remove(&intr->instr);
+            }
+            (void)nir_progress(true, impl, nir_metadata_none);
+        }
+        anyPromoted = true;
+    }
+
+    if (anyPromoted) {
+        nir_opt_copy_prop(nir);
+        nir_opt_constant_folding(nir);
+        nir_opt_algebraic(nir);
+        nir_opt_dce(nir);
+    }
+    return anyPromoted;
 }
 
 // 2. 对确定只读的 global buffer load 标记 ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER（不盲加 ACCESS_CAN_SPECULATE）
@@ -1975,6 +2336,7 @@ void optimizeComputeNir(nir_shader *nir, const shader::CompileKey &key, shader::
     if (envDisabled("TURNIP_DISABLE_COMPUTE_OPT")) return;
 
     applyAndReflectDivSpecs(nir, key, stage);
+    promoteReadOnlyBuffersToIsam(nir, key, stage);
     promoteReadOnlyGlobalLoads(nir, stage);
     if (optLoopStrengthReduction(nir)) runCleanups(nir, 2, false);
     if (optFlattenRoIneGuardInLoops(nir, stage)) runCleanups(nir, 2, false);

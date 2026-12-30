@@ -17,12 +17,15 @@ std::vector<ArgumentBlock> &pool() {
 
 ArgumentBlock makeBlock(adreno::Device *gpu, size_t bytes) {
     ArgumentBlock block = {};
-    if (!adreno::allocate(gpu, bytes, 4096, adreno::Storage::Shared, &block.memory))
+    if (adreno::allocate(gpu, bytes, 4096, adreno::Storage::Shared, &block.memory))
+        block.isamSlot = adreno::reserveStorageBuffer(gpu, block.memory.address, block.memory.bytes);
+    else
         block.memory = {.bytes = bytes, .contents = operator new(bytes)};
     return block;
 }
 
 void freeBlock(adreno::Device *gpu, const ArgumentBlock &block) {
+    if (block.isamSlot) adreno::releaseSlot(gpu, block.isamSlot);
     if (block.isOfGpu()) adreno::free(gpu, block.memory);
     else operator delete(block.memory.contents);
 }
@@ -50,7 +53,7 @@ Slice Upkeep::allocate(size_t bytes, size_t alignment) {
     }
     _used = at + bytes;
     const ArgumentBlock &block = _blocks.back();
-    return {static_cast<char *>(block.memory.contents) + at, block.memory.address + at};
+    return {static_cast<char *>(block.memory.contents) + at, block.memory.address + at, block.isamSlot, uint32_t(at)};
 }
 
 Slice Upkeep::copy(const void *bytes, size_t length) {

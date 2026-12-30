@@ -10,12 +10,15 @@ NS_ASSUME_NONNULL_BEGIN
 // Memory for what a client passes by value and for the argument records, in blocks that go from one command buffer to the next.
 struct ArgumentBlock {
     adreno::Allocation memory;
+    uint32_t isamSlot = 0;
     bool isOfGpu() const { return memory.memory; }
 };
 
 struct Slice {
     void *contents;                                    // write combined: written in order, never read
     uint64_t address;
+    uint32_t isamSlot = 0;
+    uint32_t isamOffset = 0;
 };
 
 // What encoded work needs for as long as the GPU may run it.

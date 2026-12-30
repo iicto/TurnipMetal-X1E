@@ -633,7 +633,7 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     NSUInteger _fitting;                               // the threads this code has registers for
     VkPipeline _commandPipeline;                       // the function as commands run it
     adreno::Allocation _chosen;                        // with _forCommands
-    PipelineVariants<AdrenoComputePipeline *> _coded, _wide, _commanded;
+    PipelineVariants<AdrenoComputePipeline *> _coded, _wide, _commanded, _noIsam;
     std::mutex _tpgSpecLock;
     struct TpgSpecEntry {
         uint64_t packed;
@@ -677,6 +677,22 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     _divParamCount = std::min<uint8_t>(compiled.divParamCount, shader::maxDivSpecs);
     _tpgSpecFlags = compiled.tpgSpecFlags;
     _hasDivSpecs = std::ranges::any_of(key.divSpecs, [](const shader::DivSpec &s) { return s.valid != 0; });
+    _noIsamBuffers = key.noIsamBuffers;
+    _ir3Regs = compiled.ir3Regs;
+    _ir3Instrs = compiled.ir3Instrs;
+    _ir3MaxWaves = compiled.ir3MaxWaves;
+    _ir3PvtBytes = compiled.ir3PvtBytes;
+    static const bool specLog = []() {
+        const char *e = getenv("TURNIP_SPEC_LOG");
+        return e && e[0] == '1';
+    }();
+    if (specLog && !_hasDivSpecs && !_requiredThreads.width && !_noIsamBuffers &&
+        (_kernel.arguments.isamBuffers != 0 || _divParamCount != 0)) {
+        const char *fn = descriptor.computeFunction.name.UTF8String ?: "<unnamed>";
+        fprintf(stderr, "[TM-SPEC] BASE fn=%s regs=%u instr=%u waves=%u pvt=%u tew=%lu isam=0x%x div=%u flags=0x%x\n",
+                fn, _ir3Regs, _ir3Instrs, _ir3MaxWaves, _ir3PvtBytes,
+                (unsigned long)_executionWidth, _kernel.arguments.isamBuffers, _divParamCount, _tpgSpecFlags);
+    }
     if (compiled.copiesDraws) copied = true;
     return self;
 }
@@ -738,6 +754,36 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
 
 // A program that does not ask for the maximum may dispatch more threads than the code has registers for. Then the same function is compiled
 // for just that size, slower but whole. What does not fit on a core even so would wait at its first barrier for ever.
+static MTLComputePipelineDescriptor *copyComputeDesc(MTLComputePipelineDescriptor *src) {
+    MTLComputePipelineDescriptor *copy = [src copy];
+    if ([src respondsToSelector:@selector(openCLModeEnabled)])
+        copy.openCLModeEnabled = src.openCLModeEnabled;
+    copy.supportIndirectCommandBuffers = NO;
+    return copy;
+}
+
+static bool specLogEnabled() {
+    static const bool on = []() {
+        const char *e = getenv("TURNIP_SPEC_LOG");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+- (AdrenoComputePipeline *)pipelineForNoIsamBuffers:(uint32_t)mask in:(Recording &)recording {
+    if ((mask & ~_noIsamBuffers) == 0) return self;
+    const uint64_t coded = _kernel.arguments.codedTextures;
+    return findVariant(_noIsam, mask, coded, noMemory, recording, [&](NSError **error) {
+        __block NSError *specErr = nil;
+        AdrenoComputePipeline *made = makeForNoIsamBuffers(mask, ^id {
+            return [self makeWith:copyComputeDesc(self->_descriptor) error:&specErr];
+        });
+        if (!made && error) *error = specErr;
+        return made;
+    });
+}
+
+// 性能优化 CS-TPG-SPEC：对变长工作组按实际 threadsPerThreadgroup 特化重编译，失败或引入新 spill 时静默回退 self。
 - (AdrenoComputePipeline *)pipelineForThreadgroup:(MTLSize)size in:(Recording &)recording {
     const NSUInteger threads = size.width * size.height * size.depth;
     if (![self takesThreadgroup:size]) {
@@ -747,22 +793,22 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
         }
         const uint64_t packed = size.width | size.height << 16 | size.depth << 32;
         return findVariant(_wide, packed, _kernel.arguments.codedTextures, tooWide, recording, [&](NSError **error) {
-            MTLComputePipelineDescriptor *exact = [self->_descriptor copy];
+            MTLComputePipelineDescriptor *exact = copyComputeDesc(self->_descriptor);
             exact.requiredThreadsPerThreadgroup = size;
-            exact.supportIndirectCommandBuffers = NO;
             AdrenoComputePipeline *made = [self makeWith:exact error:error];
             return made && threads <= made->_fitting ? made : nil;
         });
     }
 
-    // 性能优化 CS-TPG-SPEC：对变长工作组按实际 threadsPerThreadgroup 特化重编译，失败或引入新 spill 时静默回退 self。
+    // 性能优化 CS-TPG-SPEC：仅对含循环/barrier/spill/除法的非极简 kernel 特化，避免 small_noop 等误伤。
     static const bool disabled = []() {
         const char *e = getenv("TURNIP_DISABLE_CS_TPG_SPEC");
         return e && e[0] == '1';
     }();
     if (disabled || _requiredThreads.width != 0 || _hasDivSpecs || !threads || threads > shader::mostThreads) return self;
     const bool wantIdivOrLoop = (_tpgSpecFlags & (shader::tpgSpecWgsIdiv | shader::tpgSpecWgsLoop | shader::tpgSpecHasSpills)) != 0;
-    const bool wantSmallWave = threads <= 64 && _executionWidth == 128;
+    const bool nonTrivial = (_tpgSpecFlags & (shader::tpgSpecHasLoop | shader::tpgSpecHasBarrier | shader::tpgSpecHasSpills)) != 0;
+    const bool wantSmallWave = nonTrivial && threads <= 64 && _executionWidth == 128;
     const bool wantBarrierRoom = (_tpgSpecFlags & shader::tpgSpecHasBarrier) != 0 && threads <= 256 && _fitting > threads;
     if (!wantIdivOrLoop && !wantSmallWave && !wantBarrierRoom) return self;
 
@@ -777,16 +823,27 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
 
     __block NSError *specErr = nil;
     const uint64_t coded = _kernel.arguments.codedTextures;
+    const uint32_t noIsam = _noIsamBuffers;
     AdrenoComputePipeline *made = makeForCodedTextures(coded, ^id {
-        MTLComputePipelineDescriptor *exact = [self->_descriptor copy];
-        exact.requiredThreadsPerThreadgroup = size;
-        exact.supportIndirectCommandBuffers = NO;
-        return [self makeWith:exact error:&specErr];
+        return makeForNoIsamBuffers(noIsam, ^id {
+            MTLComputePipelineDescriptor *exact = copyComputeDesc(self->_descriptor);
+            exact.requiredThreadsPerThreadgroup = size;
+            return [self makeWith:exact error:&specErr];
+        });
     });
     if (made) {
         const bool baseNoSpill = (_tpgSpecFlags & shader::tpgSpecHasSpills) == 0;
         const bool madeHasSpill = (made->_tpgSpecFlags & shader::tpgSpecHasSpills) != 0;
         if (threads > made->_fitting || (baseNoSpill && madeHasSpill)) made = nil;
+    }
+    if (made && specLogEnabled()) {
+        const char *fn = _descriptor.computeFunction.name.UTF8String ?: "<unnamed>";
+        fprintf(stderr, "[TM-SPEC] CS-TPG-SPEC fn=%s tpg=(%lu,%lu,%lu) regs=%u->%u instr=%u->%u waves=%u->%u tew=%lu->%lu pvt=%u->%u isam=0x%x\n",
+                fn, (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth,
+                _ir3Regs, made->_ir3Regs, _ir3Instrs, made->_ir3Instrs,
+                _ir3MaxWaves, made->_ir3MaxWaves,
+                (unsigned long)_executionWidth, (unsigned long)made->_executionWidth,
+                _ir3PvtBytes, made->_ir3PvtBytes, made->_kernel.arguments.isamBuffers);
     }
     std::lock_guard lock(_tpgSpecLock);
     for (const auto &entry : _tpgSpecEntries) {
@@ -835,14 +892,24 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
 
     __block NSError *specErr = nil;
     const uint64_t coded = _kernel.arguments.codedTextures;
+    const uint32_t noIsam = _noIsamBuffers;
     const auto *specsRef = &specs;
     AdrenoComputePipeline *made = makeForCodedTextures(coded, ^id {
-        return makeForDivSpecs(*specsRef, ^id {
-            MTLComputePipelineDescriptor *exact = [self->_descriptor copy];
-            exact.supportIndirectCommandBuffers = NO;
-            return [self makeWith:exact error:&specErr];
+        return makeForNoIsamBuffers(noIsam, ^id {
+            return makeForDivSpecs(*specsRef, ^id {
+                return [self makeWith:copyComputeDesc(self->_descriptor) error:&specErr];
+            });
         });
     });
+    if (made && specLogEnabled()) {
+        const char *fn = _descriptor.computeFunction.name.UTF8String ?: "<unnamed>";
+        fprintf(stderr, "[TM-SPEC] UBO-DIV-SPEC fn=%s s0=(b%u+%u=%u) regs=%u->%u instr=%u->%u waves=%u->%u tew=%lu->%lu isam=0x%x\n",
+                fn, specs[0].slot, specs[0].offset, specs[0].value,
+                _ir3Regs, made->_ir3Regs, _ir3Instrs, made->_ir3Instrs,
+                _ir3MaxWaves, made->_ir3MaxWaves,
+                (unsigned long)_executionWidth, (unsigned long)made->_executionWidth,
+                made->_kernel.arguments.isamBuffers);
+    }
 
     std::lock_guard lock(_divSpecLock);
     for (const auto &entry : _divSpecEntries) {

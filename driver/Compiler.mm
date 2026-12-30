@@ -10,6 +10,7 @@ namespace {
 
 thread_local uint64_t wantedCodedTextures;             // see makeForCodedTextures
 thread_local shader::DivSpec wantedDivSpecs[shader::maxDivSpecs];  // see makeForDivSpecs
+thread_local uint32_t wantedNoIsamBuffers;             // see makeForNoIsamBuffers
 
 void *copyKey(const shader::CompileKey &key, NSData *libraries, NSUInteger *size) {
     *size = sizeof key + libraries.length;
@@ -124,6 +125,7 @@ shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor) {
         .deeperCalls = deeperCalls(descriptor.maxCallStackDepth),
         .openCL = [descriptor respondsToSelector:@selector(openCLModeEnabled)] && descriptor.openCLModeEnabled,
         .codedTextures = wantedCodedTextures,
+        .noIsamBuffers = wantedNoIsamBuffers,
     };
     std::ranges::copy(wantedDivSpecs, key.divSpecs);
     return key;
@@ -140,6 +142,14 @@ id makeForDivSpecs(const shader::DivSpec (&specs)[shader::maxDivSpecs], NS_NOESC
     std::ranges::copy(specs, wantedDivSpecs);
     id made = make();
     std::ranges::fill(wantedDivSpecs, shader::DivSpec{});
+    return made;
+}
+
+id makeForNoIsamBuffers(uint32_t mask, NS_NOESCAPE id (^make)(void)) {
+    const uint32_t prev = wantedNoIsamBuffers;
+    wantedNoIsamBuffers = mask;
+    id made = make();
+    wantedNoIsamBuffers = prev;
     return made;
 }
 

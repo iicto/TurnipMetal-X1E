@@ -31,5 +31,7 @@ std::optional<shader::ColorCode> colorCode(MTLRenderPipelineColorAttachmentDescr
 id _Nullable makeForCodedTextures(uint64_t textures, NS_NOESCAPE id _Nullable (^make)(void));
 // 在当前线程携带运行时常量除数特化参数调用 MAKE（与 makeForCodedTextures 相同模式）。
 id _Nullable makeForDivSpecs(const shader::DivSpec (&specs)[shader::maxDivSpecs], NS_NOESCAPE id _Nullable (^make)(void));
+// 在当前线程携带禁用 RO-SSBO-ISAM 的 buffer slot 掩码调用 MAKE。
+id _Nullable makeForNoIsamBuffers(uint32_t mask, NS_NOESCAPE id _Nullable (^make)(void));
 
 NS_ASSUME_NONNULL_END

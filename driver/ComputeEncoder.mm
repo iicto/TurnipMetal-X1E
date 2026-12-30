@@ -67,7 +67,7 @@
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     const Slice slice = _recording->upkeep.copy(bytes, length);
-    _dispatches->arguments.setAddress(slice.address, length, index, 0, slice.contents);
+    _dispatches->arguments.setAddress(slice.address, length, index, 0, slice.contents, slice.isamSlot, slice.isamOffset);
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     AdrenoTexture *bound = (AdrenoTexture *)texture;

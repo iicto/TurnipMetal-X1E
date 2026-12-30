@@ -80,9 +80,27 @@
 - (void)bindAtOffset:(NSUInteger)offset {
     _memoryOffset = _memory->_allocation.offset + offset;
     _address = _memory->_allocation.address + offset;
+    if (const uint32_t slot = _isamSlot.load(std::memory_order_acquire))
+        adreno::writeStorageBuffer(_device->_gpu, slot, _address, _length);
+}
+
+- (uint32_t)isamSlot {
+    if (_sparse || !_length || _length > adreno::maxIsamBufferBytes || (_address & 3ULL) != 0)
+        return 0;
+    uint32_t slot = _isamSlot.load(std::memory_order_acquire);
+    if (slot) return slot;
+    const uint32_t made = adreno::reserveStorageBuffer(_device->_gpu, _address, _length);
+    if (!made) return 0;
+    uint32_t expected = 0;
+    if (_isamSlot.compare_exchange_strong(expected, made, std::memory_order_acq_rel))
+        return made;
+    adreno::releaseSlot(_device->_gpu, made);
+    return expected;
 }
 
 - (void)dealloc {
+    if (const uint32_t slot = _isamSlot.load(std::memory_order_relaxed))
+        adreno::releaseSlot(_device->_gpu, slot);
     [(AdrenoHeap *)_heap vacate:self];
 }
 

@@ -71,6 +71,7 @@ constexpr uint8_t tpgSpecWgsIdiv    = 1u << 0;
 constexpr uint8_t tpgSpecWgsLoop    = 1u << 1;
 constexpr uint8_t tpgSpecHasSpills  = 1u << 2;
 constexpr uint8_t tpgSpecHasBarrier = 1u << 3;
+constexpr uint8_t tpgSpecHasLoop    = 1u << 4;
 
 // Everything outside the function itself that its machine code depends on.
 struct CompileKey {                                    // and after it the files of dynamic libraries, a uint32_t with its size before each
@@ -86,6 +87,8 @@ struct CompileKey {                                    // and after it the files
     uint32_t colorCodes : 24;      // fragment, tile function: a ColorCode of three bits per colour attachment
     Tessellation tessellation;     // vertex
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes
+    uint32_t noIsamBuffers;        // compute: 禁用 RO-SSBO-ISAM 提升的 buffer slot 位掩码
+    uint32_t reservedKey;          // 保持无 padding 的 8 字节对齐
     uint32_t varyings[32];         // vertex, mesh: CompiledStage::varyings of the fragment function
     DivSpec divSpecs[maxDivSpecs]; // compute: 运行时常量除数特化（valid==0 表示未启用）
 
@@ -184,6 +187,7 @@ struct Arguments {
     uint64_t codedTextures;        // a TextureCodes each
     uint32_t strides;              // vertex, compute: of the buffers that the encoder or the command says it for
     uint32_t buffersApart;         // the buffers are not in the record but in a table, see Commands
+    uint32_t isamBuffers;          // compute: 以 {heapSlot, byteOffset} 存放在原 8B record 槽位的只读 buffer 位掩码
 
     constexpr uint32_t bufferOffset(unsigned n) const { return buffersApart ? bufferTableStride * n : 8 * below(buffers, n); }
     constexpr uint32_t strideOffset(unsigned n) const { return buffersApart ? bufferOffset(n) + 8 : threadgroupOffset(32) + 4 * below(strides, n); }
@@ -550,6 +554,12 @@ struct CompiledStage {
     DivParam divParams[maxDivSpecs];                   // compute: 可特化的只读 buffer 常量除数参数反射
     uint8_t divParamCount;
     uint8_t tpgSpecFlags;                              // compute: tpgSpec* 位标志
+    uint8_t ir3MaxWaves;                               // compute: 编译后 max_waves
+    uint8_t reservedStage;                             // 对齐保留字节
+    uint16_t ir3Regs;                                  // compute: 全寄存器数 (max_reg + 1)
+    uint16_t ir3Instrs;                                // compute: 指令长度 instrlen
+    uint16_t ir3PvtBytes;                              // compute: private memory 字节数
+    uint16_t reservedStage2;                           // 对齐保留字节
     // Vertex, then tessellation control and evaluation. Of a kernel, its code; and if the key says so, that which takes commands. Of a mesh
     // function, its code and that of the vertex function that draws what it makes.
     uint32_t codeBytes[3];

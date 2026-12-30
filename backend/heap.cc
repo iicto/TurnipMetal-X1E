@@ -201,4 +201,46 @@ void writeTexelBuffer(Device *d, uint32_t slot, uint64_t address, VkDeviceSize b
     write(d, shader::writableSlot(slot), VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, {.pStorageTexelBuffer = &texels});
 }
 
+// A7XX 启用 storage_8bit 时 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 会写出 2 个 slot (128B)，
+// 必须先写入栈上临时缓冲区，仅拷贝前 64B（支持 16/32-bit isam.v 的 R16_UINT 描述符）到 1-slot 堆项。
+static void writeStorageBufferLocked(Device *d, Heap &heap, uint32_t slot, uint64_t address, VkDeviceSize bytes) {
+    if (!bytes || bytes > maxIsamBufferBytes || (address & 3ULL) != 0) {
+        memset(descriptor(heap, slot), 0, shader::heapSlotBytes);
+        return;
+    }
+    const VkDescriptorAddressInfoEXT info = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+        .address = address,
+        .range = bytes,
+    };
+    const VkDescriptorGetInfoEXT get = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+        .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .data = {.pStorageBuffer = &info},
+    };
+    alignas(16) uint8_t tmp[shader::heapSlotBytes * 2]{};
+    vkGetDescriptorEXT(d->handle, &get, sizeof tmp, tmp);
+    memcpy(descriptor(heap, slot), tmp, shader::heapSlotBytes);
+}
+
+uint32_t reserveStorageBuffer(Device *d, uint64_t address, VkDeviceSize bytes) {
+    if (!bytes || bytes > maxIsamBufferBytes || (address & 3ULL) != 0)
+        return 0;
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    const uint32_t slot = reserve(d, 1);
+    if (!slot)
+        return 0;
+    writeStorageBufferLocked(d, heap, slot, address, bytes);
+    return slot;
+}
+
+void writeStorageBuffer(Device *d, uint32_t slot, uint64_t address, VkDeviceSize bytes) {
+    if (!slot)
+        return;
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    writeStorageBufferLocked(d, heap, slot, address, bytes);
+}
+
 }  // namespace adreno

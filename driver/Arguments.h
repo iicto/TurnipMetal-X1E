@@ -13,8 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 struct BoundBuffer {
     uint64_t start, length, offset;                    // where it starts, and what of it is bound
     AdrenoMemory *__unsafe_unretained _Nullable memory;                 // null when all that is known is its address
+    AdrenoBuffer *__unsafe_unretained _Nullable buffer;                 // 非空时可懒分配 _isamSlot
     const void *_Nullable cpuBase;                     // offset==0 时的 CPU 可读指针（仅 Shared/Managed/setBytes）
     uint32_t stride;                                   // of its elements, when the pipeline leaves that to the encoder
+    uint32_t isamSlot;                                 // setBytes 等无 AdrenoBuffer 对象时的堆槽位
+    uint32_t isamBaseOffset;                           // isamSlot 内的起始字节偏移
 
     uint64_t address() const { return start + offset; }
     uint64_t bytes() const { return offset < length ? length - offset : 0; }
@@ -45,15 +48,16 @@ public:
         const void *cpu = (buffer && buffer->_memory && storageMode(buffer->_options) != MTLStorageModePrivate)
                               ? buffer->_memory->_allocation.contents
                               : nullptr;
-        _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, cpu, uint32_t(stride)} : BoundBuffer{};
+        _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, buffer, cpu, uint32_t(stride), 0, 0} : BoundBuffer{};
         _version++;
     }
-    void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0, const void *_Nullable cpu = nullptr) {
-        _buffers[index] = {address, bytes, 0, nil, cpu, uint32_t(stride)};
+    void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0,
+                    const void *_Nullable cpu = nullptr, uint32_t isamSlot = 0, uint32_t isamBaseOffset = 0) {
+        _buffers[index] = {address, bytes, 0, nil, nil, cpu, uint32_t(stride), isamSlot, isamBaseOffset};
         _version++;
     }
     void setStructure(AdrenoAccelerationStructure *_Nullable structure, NSUInteger index) {
-        _buffers[index] = structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory, nullptr, 0} : BoundBuffer{};
+        _buffers[index] = structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory, nil, nullptr, 0, 0, 0} : BoundBuffer{};
         _version++;
     }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {
@@ -86,6 +90,24 @@ public:
         const uint32_t *_Nullable threadgroup;         // the word of each index
         const void *_Nullable draw;                    // the TessellationFactors or PassArguments
     };
+    // 检查哪些已提升为 isamBuffers 的槽位在当前绑定下无法安全使用 {heapSlot, byteOffset}
+    uint32_t noIsamMask(const shader::Arguments &arguments) const {
+        if (!arguments.isamBuffers) return 0;
+        uint32_t bad = 0;
+        forEachBit(arguments.buffers & arguments.isamBuffers, [&](unsigned i) {
+            const BoundBuffer &b = _buffers[i];
+            if (b.bytes() == 0) return;
+            if ((b.offset & 3ULL) != 0 || b.offset > adreno::maxIsamBufferBytes) {
+                bad |= (1u << i);
+                return;
+            }
+            const uint32_t slot = b.buffer ? [b.buffer isamSlot] : b.isamSlot;
+            const uint64_t totalOff = uint64_t(b.buffer ? 0u : b.isamBaseOffset) + b.offset;
+            if (!slot || (totalOff & 3ULL) != 0 || totalOff > adreno::maxIsamBufferBytes)
+                bad |= (1u << i);
+        });
+        return bad;
+    }
     // Writes a record and returns its address.
     uint64_t write(Upkeep &upkeep, const StageInterface &stage, const Rest &rest) const {
         const shader::Arguments &arguments = stage.arguments;
@@ -93,7 +115,19 @@ public:
         if (!bytes) return 0;
         const Slice record = upkeep.allocate(bytes);
         auto *address = static_cast<uint64_t *>(record.contents);
-        if (!arguments.buffersApart) forEachBit(arguments.buffers, [&](unsigned i) { *address++ = _buffers[i].address(); });
+        if (!arguments.buffersApart) forEachBit(arguments.buffers, [&](unsigned i) {
+            if ((arguments.isamBuffers >> i) & 1u) {
+                const BoundBuffer &b = _buffers[i];
+                uint32_t pair[2] = {0u, 0u};
+                if (b.bytes() != 0) {
+                    pair[0] = b.buffer ? [b.buffer isamSlot] : b.isamSlot;
+                    pair[1] = uint32_t(uint64_t(b.buffer ? 0u : b.isamBaseOffset) + b.offset);
+                }
+                memcpy(address++, pair, sizeof pair);
+            } else {
+                *address++ = _buffers[i].address();
+            }
+        });
         auto *word = reinterpret_cast<uint32_t *>(address);
         for (int half = 0; half < 2; half++) forEachBit(arguments.textures[half], [&](unsigned i) { *word++ = _textures[64 * half + i].slot; });
         for (int half = 0; half < 2; half++)

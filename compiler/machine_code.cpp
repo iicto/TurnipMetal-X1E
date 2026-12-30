@@ -238,7 +238,14 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
         std::unordered_map<nir_def *, bool> uniformMemo;
         NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, &uniformMemo);
         tu_preprocess_nir(&compiler, s, &k);
-        if (which == MESA_SHADER_COMPUTE) optimizeComputeNir(s, key, stage);
+        if (which == MESA_SHADER_COMPUTE) {
+            NIR_PASS(_, s, nir_convert_address_format, nir_var_mem_global,
+                     nir_address_format_64bit_global,
+                     nir_address_format_64bit_global_32bit_offset);
+            NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_global,
+                     nir_address_format_64bit_global_32bit_offset);
+            optimizeComputeNir(s, key, stage);
+        }
     }
 
     // All waves of a threadgroup that has barriers are on the core at once: with 1024 threads each has 12 registers, with 256 the 48 that code
@@ -314,6 +321,10 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
                 stage.maxTotalThreads = s->variant->has_barrier ? std::min<unsigned>(most, s->variant->info.max_waves * s->variant->info.subgroup_size) : most;
                 if (s->variant->has_barrier) stage.tpgSpecFlags |= shader::tpgSpecHasBarrier;
                 if (s->variant->pvtmem_size > 0u || best.privateAccesses() > 0u) stage.tpgSpecFlags |= shader::tpgSpecHasSpills;
+                stage.ir3Regs = uint16_t(s->variant->info.max_reg >= 0 ? s->variant->info.max_reg + 1 : 0);
+                stage.ir3Instrs = uint16_t(std::min<unsigned>(s->variant->instrlen, UINT16_MAX));
+                stage.ir3MaxWaves = uint8_t(std::min<unsigned>(s->variant->info.max_waves, UINT8_MAX));
+                stage.ir3PvtBytes = uint16_t(std::min<unsigned>(s->variant->pvtmem_size, UINT16_MAX));
             }
         }
     }

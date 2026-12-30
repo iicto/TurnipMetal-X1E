@@ -90,6 +90,9 @@ void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect)
     AdrenoComputePipeline *fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_recording];
     if (!fitting) return;
     fitting = [fitting pipelineForDivSpecs:*_arguments in:_recording];
+    if (const uint32_t bad = _arguments->noIsamMask(fitting->_kernel.arguments))
+        fitting = [fitting pipelineForNoIsamBuffers:(fitting->_noIsamBuffers | bad) in:_recording];
+    if (!fitting) return;
     const shader::Arguments &used = fitting->_kernel.arguments;
     const bool hasImageblock = used.threadgroupBuffers >> shader::imageblockMemory;
     if (hasImageblock && !placeImageblock(fitting, size)) return;

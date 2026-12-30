@@ -13,8 +13,10 @@ constexpr NSUInteger bufferAlignment = 256;            // any texel buffer or li
     uint64_t _address;
     NSUInteger _length;
     VkDeviceSize _memoryOffset;                        // of its first byte in the VkDeviceMemory
+    std::atomic<uint32_t> _isamSlot;                   // 懒分配的只读 STORAGE_BUFFER 堆槽位（0 表示未分配或不支持）
     std::unique_ptr<SparseTiles> _sparse;              // null for a buffer with memory of its own
 }
+- (uint32_t)isamSlot;
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device length:(NSUInteger)length options:(MTLResourceOptions)options;
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device
                                   bytes:(void *)bytes
