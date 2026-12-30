@@ -493,6 +493,71 @@ class Builtins(unittest.TestCase):
     def test_counts_of_zero(self):
         self.check(ZERO_IS_DEFINED, ', i1 false')
 
+    def test_reflected_argument_cannot_recurse_again(self):
+        # The second invocation still runs all effects before the comparison.
+        functions = """define internal float @reflect(float %x, ptr %p) {
+%a = load i32, ptr %p
+%b = add i32 %a, 1
+store i32 %b, ptr %p
+%neg = fcmp olt float %x, 0.0
+br i1 %neg, label %again, label %done
+again:
+%y = fneg float %x
+%z = call float @reflect(float %y, ptr %p)
+%answer = fneg float %z
+ret float %answer
+done:
+%v = fadd float %x, 1.0
+ret float %v }"""
+        body = """%p = alloca i32
+store i32 0, ptr %p
+%r0 = call float @reflect(float %x0, ptr %p)
+%r1 = load i32, ptr %p"""
+        values, counts = self.evaluate(body, [F], [F, I], [[-2, -0.0, 0.0, 3, nan]], functions)
+        self.assertEqual(counts, [2, 1, 1, 1, 1])
+        self.assertEqual(values[:4], [-3, 1, 1, 4])
+        self.assertTrue(math.isnan(values[4]))
+
+    GUARDED = """declare float @air.fabs.f32(float)
+define internal float @left(float %x) {
+%y = call float @air.fabs.f32(float %x)
+%c = fcmp olt float %y, 7.5
+br i1 %c, label %go, label %stop
+go:
+%v = call float @right(float %y)
+ret float %v
+stop: ret float 9.0 }
+define internal float @right(float %x) {
+%c = fcmp ult float %x, 7.5
+br i1 %c, label %stop, label %go
+go:
+%v = call float @left(float %x)
+ret float %v
+stop: ret float 3.0 }"""
+
+    def test_calls_under_disjoint_comparisons(self):
+        body = '%r0 = call float @left(float %x0)\n%r1 = call float @right(float %x0)'
+        left, right = self.evaluate(body, [F], [F, F], [[-8, 0, 7, 7.5, 9, nan]], self.GUARDED)
+        self.assertEqual(left, [9, 3, 3, 9, 9, 9])
+        self.assertEqual(right, [3, 3, 3, 9, 9, 3])
+
+    def test_unproved_cycles_are_still_refused(self):
+        for what, functions in {
+            'equality': self.GUARDED.replace('fcmp olt', 'fcmp ole'),
+            'unordered': self.GUARDED.replace('fcmp olt', 'fcmp ult').replace('fcmp ult float %x', 'fcmp olt float %x'),
+            'different bound': self.GUARDED.replace('%x, 7.5', '%x, 5.0'),
+            'different value': self.GUARDED.replace('@right(float %y)', '@right(float %x)'),
+            'zero after flushing': self.GUARDED.replace('7.5', '0.0'),
+            'subnormal bound': self.GUARDED.replace('7.5', '0x36A0000000000000'),
+            'same destination': self.GUARDED.replace('%go, label %stop', '%go, label %go'),
+            'second caller': self.GUARDED.replace('stop: ret float 9.0', 'stop: br label %go'),
+            'nonduplicable helper': self.GUARDED.replace('@right(float %x) {', '@right(float %x) noduplicate {'),
+            'nonduplicable call': self.GUARDED.replace('%c = fcmp ult', '%a = call float @air.fabs.f32(float %x) noduplicate\n%c = fcmp ult'),
+            'another recursive call': self.GUARDED.replace('stop: ret float 3.0', 'stop: %w = call float @right(float %x)\nret float %w'),
+        }.items():
+            with self.subTest(what), self.assertRaisesRegex(lab.Refused, 'calls itself'):
+                lab.compile(air.assemble(air.kernel('%r0 = call float @left(float %x0)', [F], [F], functions)), lab.COMPUTE)
+
     def test_unknown_function(self):
         with self.assertRaisesRegex(lab.Refused, r'air\.no_such_function\.f32'):
             self.evaluate('%r0 = call float @air.no_such_function.f32(float %x0)', [F], [F], [[1.0]], 'declare float @air.no_such_function.f32(float)')
