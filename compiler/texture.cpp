@@ -272,20 +272,25 @@ nir_def *addressTexel(const Call &c, const Shape &s, nir_def *slot, nir_def *coo
 }
 
 // Reads a cube, whose descriptor takes directions only, by sampling a face at the centre of a texel.
-Texel readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, Operands &o, const llvm::Value *sampler) {
+Value readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, Operands &o, const llvm::Value *sampler) {
     auto *b = c.b();
     nir_def *texel = o.index(), *face = o.index(), *layer = s.array ? o.index() : nullptr, *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(b, 0);
     if (sampler) texel = addressTexel(c, s, slot, texel, level, sampler);
-    nir_def *size = sizeOfLevel(c, s, slot, level);
-    nir_def *at = nir_fadd_imm(b, nir_fdiv(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_u2f32(b, texel), 2), 1), nir_i2f32(b, nir_trim_vector(b, size, 2))), -1);
-    nir_def *right = nir_channel(b, at, 0), *down = nir_channel(b, at, 1), *left = nir_fneg(b, right), *up = nir_fneg(b, down), *one = nir_imm_float(b, 1), *back = nir_imm_float(b, -1);
-    nir_def *directions[] = {nir_vec3(b, one, up, left), nir_vec3(b, back, up, right), nir_vec3(b, right, one, down),
-                             nir_vec3(b, right, back, up), nir_vec3(b, right, up, one), nir_vec3(b, left, up, back)};
-    nir_def *direction = directions[0];
-    for (unsigned i = 1; i < 6; ++i) direction = nir_bcsel(b, nir_ieq_imm(b, face, i), directions[i], direction);
-    if (layer) direction = append(b, direction, nir_u2f32(b, layer));
-    return fetch(c, nir_texop_txl, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.plainSampler(VK_FILTER_NEAREST)),
-                                               nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))});
+    nir_def *size = nir_trim_vector(b, sizeOfLevel(c, s, slot, level), 2);
+    auto *type = c.call.getType();
+    // A direction outside the face would select a neighbouring face.
+    return c.t.choose(nir_ball(b, nir_ult(b, texel, size)), type, [&] {
+        nir_def *at = nir_fadd_imm(b, nir_fdiv(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_u2f32(b, texel), 2), 1), nir_i2f32(b, size)), -1);
+        nir_def *right = nir_channel(b, at, 0), *down = nir_channel(b, at, 1), *left = nir_fneg(b, right), *up = nir_fneg(b, down), *one = nir_imm_float(b, 1), *back = nir_imm_float(b, -1);
+        nir_def *directions[] = {nir_vec3(b, one, up, left), nir_vec3(b, back, up, right), nir_vec3(b, right, one, down),
+                                 nir_vec3(b, right, back, up), nir_vec3(b, right, up, one), nir_vec3(b, left, up, back)};
+        nir_def *direction = directions[0];
+        for (unsigned i = 1; i < 6; ++i) direction = nir_bcsel(b, nir_ieq_imm(b, face, i), directions[i], direction);
+        if (layer) direction = append(b, direction, nir_u2f32(b, layer));
+        Texel result = fetch(c, nir_texop_txl, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.plainSampler(VK_FILTER_NEAREST)),
+                                                           nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))});
+        return withResidency(c, result);
+    }, c.t.zero(type));
 }
 
 constexpr uint64_t readWrite = 3;                      // the access operand: sample, read, write, read_write
@@ -314,7 +319,7 @@ Value read(const Call &c) {
     const auto number = numberOf(c, texelOf(c));
     const auto coded = c.t.codedTexture(c.operand(0));
     if (coded && (access == readWrite || number != nir_type_float || s.cube())) c.refuse("does not take textures of video or BGR10_XR");
-    if (s.cube() && access != readWrite) return withResidency(c, readCube(c, s, slot, number, o, sampler));
+    if (s.cube() && access != readWrite) return readCube(c, s, slot, number, o, sampler);
     nir_def *coordinate = texelCoordinate(c, s, o);
     if (sampler && !s.cube() && !s.multisampled() && !s.buffer() && o.at + 3 == c.count()) {
         if (!isZero(o.peek())) {

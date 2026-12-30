@@ -522,10 +522,14 @@ declare void @air.write_texture_2d.u.v4i64(ptr addrspace(1), <2 x i32>, <4 x i64
                  f'{flat}(ptr addrspace(1) %t, ptr addrspace(2) {{0}}, <2 x i32> %at, <2 x i32> zeroinitializer, i32 1, i32 0)',
                  f'{faces}(ptr addrspace(1) %u, ptr addrspace(2) {{0}}, <2 x i32> %at, i32 3, i32 0, i32 0)']
 
+        places = [(x, y) for y in range(-1, 5) for x in range(-3, 7)]
+
         def compiled(modes, sampler='@s'):
-            body = """%x = sub i32 %i, 3
+            body = """%col = urem i32 %i, 10
+%row = udiv i32 %i, 10
+%x = sub i32 %col, 3
+%y = sub i32 %row, 1
 %at0 = insertelement <2 x i32> undef, i32 %x, i32 0
-%y = and i32 %x, 1
 %at = insertelement <2 x i32> %at0, i32 %y, i32 1
 %none = call ptr addrspace(2) @air.get_read_sampler()
 """ + '\n'.join(f'%t{n} = call {read} {call.format(sampler)}\n%v{n} = extractvalue {read} %t{n}, 0\n%r{n} = extractelement <4 x float> %v{n}, i32 0' for n, call in enumerate(calls))
@@ -541,22 +545,22 @@ declare {read} {faces}(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, 
 
         def run(modes, sampler='@s'):
             nir, header = compiled(modes, sampler)
-            out = [lab.Buffer(bytes(40)) for _ in calls]
-            lab.dispatch(nir, header, lab.record(header, heap, {n: o.address for n, o in enumerate(out)}, {0: pyramid, 1: cube}), (1, 1, 1), (10, 1, 1))
+            out = [lab.Buffer(bytes(4 * len(places))) for _ in calls]
+            lab.dispatch(nir, header, lab.record(header, heap, {n: o.address for n, o in enumerate(out)}, {0: pyramid, 1: cube}), (1, 1, 1), (len(places), 1, 1))
             return [air.unpack('float', o.bytes()) for o in out]
 
         def expected(x_clamps, y_clamps):
             def texel(size, first, x, y):
                 x, y = min(max(x, 0), size - 1) if x_clamps else x, min(max(y, 0), size - 1) if y_clamps else y
                 return first + y * size + x + 1 if 0 <= x < size and 0 <= y < size else 0
-            places = [(x, x & 1) for x in range(-3, 7)]
             return [[texel(4, 0, x + 1, y - 1) for x, y in places], [texel(2, 100, x, y) for x, y in places], [texel(4, 300, x, y) for x, y in places]]
 
         zero, edge, repeat = 0, 1, 2
         self.assertEqual(expected(True, True), run(edge | edge << 3))
         self.assertEqual(expected(True, False), run(edge | zero << 3))
         self.assertEqual(expected(True, True), run(0, '%given'))
-        self.assertEqual(expected(False, False)[:2], run(0, '%none')[:2])
+        self.assertEqual(expected(False, False), run(zero | zero << 3))
+        self.assertEqual(expected(False, False), run(0, '%none'))
         with self.assertRaisesRegex(lab.Refused, 'another address mode'):
             compiled(repeat | repeat << 3)
 
