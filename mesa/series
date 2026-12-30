@@ -68,3 +68,5 @@
 0070-ir3-Batch-independent-texture-fetches-and-guard-if-c.patch
 0071-tu-Skip-non-texture-formats-in-format_list_has_swaps.patch
 0072-tu-autotune-Do-not-charge-pixel-bandwidth-for-UBWC-c.patch
+0073-ir3-Keep-loop-body-fmad-accumulators-on-vector-ALU.patch
+0074-ir3-Optimize-A7XX-imul-hoist-ssbo-shift-preamble-and-subgroups.patch
