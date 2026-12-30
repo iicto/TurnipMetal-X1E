@@ -94,9 +94,27 @@ public:
     uint32_t noIsamMask(const shader::Arguments &arguments) const {
         if (!arguments.isamBuffers) return 0;
         uint32_t bad = 0;
+        const uint32_t writtenMask = arguments.buffers & arguments.writtenBuffers;
         forEachBit(arguments.buffers & arguments.isamBuffers, [&](unsigned i) {
             const BoundBuffer &b = _buffers[i];
             if (b.bytes() == 0) return;
+            if (writtenMask) {
+                const uint64_t bStart = b.address();
+                const uint64_t bEnd = bStart + b.bytes();
+                bool aliases = false;
+                forEachBit(writtenMask, [&](unsigned w) {
+                    const BoundBuffer &wb = _buffers[w];
+                    if (wb.bytes() == 0) return;
+                    const uint64_t wStart = wb.address();
+                    const uint64_t wEnd = wStart + wb.bytes();
+                    if ((b.memory && b.memory == wb.memory) || (bStart < wEnd && wStart < bEnd))
+                        aliases = true;
+                });
+                if (aliases) {
+                    bad |= (1u << i);
+                    return;
+                }
+            }
             if ((b.offset & 3ULL) != 0 || b.offset > adreno::maxIsamBufferBytes) {
                 bad |= (1u << i);
                 return;

@@ -101,6 +101,7 @@ shader::CompileKey meshKey(MTLRenderPipelineDescriptor *descriptor, AdrenoFuncti
     return key;
 }
 
+static uint32_t computeOptDisableFlags();
 shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor) {
     shader::CompileKey key = {
         .stage = shader::Stage::Compute,
@@ -114,6 +115,7 @@ shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor) {
         key.setColorCode(i, format::info(color).values == format::Values::Signed ? shader::ColorCode::Signed : srgb ? shader::ColorCode::Srgb
                             : color == MTLPixelFormatBGR10_XR ? shader::ColorCode::Coded : shader::ColorCode::Plain);
     }
+    key.optDisableFlags = computeOptDisableFlags();
     return key;
 }
 
