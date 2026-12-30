@@ -38,15 +38,16 @@ struct GpuBuffer {
     IOMemoryMap *cpu=nullptr;
     bool made=false;                                   /* the driver's pages, not a task's */
     GpuPurge wanted=GpuPurge::Keep,applied=GpuPurge::Keep;
-    bool closed=false,queued=false;                    /* queued: on its connection's idle list */
+    bool closed=false;
     uint64_t after=0;                                  /* idle once the jobs up to this one are done */
-    GpuBuffer *next=nullptr;
+    GpuBuffer *next=nullptr,**idle_at=nullptr;         /* idle_at: what points here on the connection's idle list */
     /* Under pages_. A sparse buffer has no memory of its own: bound says of each page whose it is, or null. bindings counts the pages of
      * sparse ones that are this buffer's, which stays as long as there are any. */
     GpuBuffer **bound=nullptr;
     uint64_t bindings=0;
     bool kept=false;                                   /* a job binds it, or did: it stays backed */
 
+    void unlinkIdle();                                 /* under the device lock */
     /* What a sparse one costs: its tables and bound, eight bytes a page each. */
     static uint64_t sparseBytes(uint64_t bytes) {return (bytes/256+GpuPageSize-1)&~uint64_t(GpuPageSize-1);}
 };

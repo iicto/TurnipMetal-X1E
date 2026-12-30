@@ -283,7 +283,7 @@ static ArmSmmu4KStatus clear_leaves(Space *s,volatile uint64_t *table,unsigned l
     }
     return wrote && publish(s,table)?ArmSmmu4KIoError:ArmSmmu4KSuccess;
 }
-ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t bytes,
+static ArmSmmu4KStatus map_pages(Space *s,Reservation *r,size_t *pool,uint64_t iova,uint64_t bytes,
     const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,ArmSmmu4KPagedPlan *plan)
 {
     if(!plan)return ArmSmmu4KArgument;
@@ -296,7 +296,13 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t
     size_t need=0;
     status=need_walk(s,s->root,s->start_level,iova,iova+bytes,&need,&s->counters.descriptor_reads);
     if(status) {++s->counters.refusals;return status;}
-    if(need>r->pages) {++s->counters.refusals;return ArmSmmu4KCapacity;}
+    if(pool) {
+        const size_t available=*pool;
+        *pool=need;
+        if(need>available)return ArmSmmu4KCapacity;
+        status=ArmSmmu4KPagedReserve(s,need,r);
+        if(status)return status;
+    } else if(need>r->pages) {++s->counters.refusals;return ArmSmmu4KCapacity;}
     const uint64_t tables_before=s->counters.table_pages;
     Commit x={s,r,runs,ArmSmmu4KPagedLeaf(attrs,0),0,0,0,bytes,UINT64_C(1)<<s->config.output_bits,iova,0};
     status=commit_walk(&x,s->root,s->start_level,iova,iova+bytes);
@@ -317,6 +323,20 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t
     ++c->maps;
     plan->kind=ArmSmmu4KPagedTlbNone;plan->leaves=x.leaves;plan->iova=iova;plan->pages=bytes/PAGE;
     return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,ArmSmmu4KPagedPlan *plan)
+{
+    return map_pages(s,r,0,iova,bytes,runs,attrs,plan);
+}
+ArmSmmu4KStatus ArmSmmu4KPagedMapFromPool(Space *s,size_t *pages,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,ArmSmmu4KPagedPlan *plan)
+{
+    if(!pages)return ArmSmmu4KArgument;
+    Reservation tables={0};
+    const ArmSmmu4KStatus status=map_pages(s,&tables,pages,iova,bytes,runs,attrs,plan);
+    ArmSmmu4KPagedCancel(s,&tables);
+    return status;
 }
 static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsigned level,uint64_t lo,uint64_t hi,
     const ArmSmmu4KPagedAttrs *expect,uint64_t bits)

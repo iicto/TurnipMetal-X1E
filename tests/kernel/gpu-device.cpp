@@ -104,6 +104,36 @@ static void budget()
     CHECK(!app.create(&more,{0,UINT64_C(2)<<20,GpuBoNew,0}));
 }
 
+/* Closing a purgeable buffer later must not hold up one closed after the first job. */
+static void idleOrder()
+{
+    Rig rig;
+    Client a(rig);
+    const auto q=a.queue();
+    const auto later=a.bo(),earlier=a.bo(),last=a.bo();
+    uint32_t before;
+    a.submit(q.handle,{{}});
+    CHECK(!rig.device.setBoState(a.c,{later.handle,GpuBoVolatile,0},&before));
+    CHECK(!rig.device.setBoState(a.c,{last.handle,GpuBoVolatile,0},&before));
+    CHECK(!rig.device.closeHandle(a.c,earlier.handle));
+    a.submit(q.handle,{{}});
+    CHECK(!rig.device.setBoState(a.c,{last.handle,GpuBoVolatile,0},&before));
+    CHECK(!rig.device.closeHandle(a.c,later.handle));
+    rig.settle();
+    CHECK(rig.reach(earlier.iova) && rig.reach(later.iova) && rig.reach(last.iova));
+    CHECK(rig.step());
+    rig.interrupt();
+    CHECK(!rig.reach(earlier.iova) && rig.reach(later.iova) && rig.reach(last.iova) && rig.device.wiredBytes()==2*Page);
+    /* Closing the connection moves the new head after its predecessor was freed. */
+    a.submit(q.handle,{{}});
+    a.quit();
+    CHECK(rig.step());
+    rig.interrupt();
+    CHECK(!rig.reach(later.iova) && rig.reach(last.iova) && rig.device.wiredBytes()==Page);
+    rig.run();
+    CHECK(!rig.device.wiredBytes() && rig.pages_done==1);
+}
+
 static void purgeable()
 {
     Rig rig;
@@ -663,6 +693,25 @@ static void waiting()
     CHECK(status==kIOReturnAborted);
 }
 
+/* The second submission sees the first job's fence only after checking its wait. */
+static void polledFence()
+{
+    Rig rig;
+    Client a(rig),b(rig);
+    const auto mine=a.event();
+    GpuTimeline *port=rig.device.copyEvent(a.c,mine.handle);
+    const auto theirs=b.event(0,port);
+    port->release();
+    const auto q=b.queue();
+    a.submit(a.queue().handle,{{a.ib(1)},{},{},{{mine.handle,1}}});
+    CHECK(rig.step() && !b.slot(theirs.value_slot));
+    b.submit(q.handle,{{b.ib(2)},{},{{theirs.handle,1}}});
+    CHECK(b.slot(theirs.value_slot)==1 && !rig.onRing());
+    rig.device.tick();
+    rig.run();
+    CHECK((rig.ran==Tags{1,2}) && b.slot(q.value_slot)==1);
+}
+
 static void sharedEvents()
 {
     Rig rig;
@@ -1085,8 +1134,9 @@ static void clocks()
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
-    order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
+    memory();closing();imports();budget();idleOrder();purgeable();purgeRace();surfaces();surfacePages();
+    order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
+    waiting();polledFence();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");

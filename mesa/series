@@ -53,3 +53,4 @@
 0055-ir3-Allocate-registers-for-loops-of-one-block.patch
 0056-ir3-Keep-liveness-and-next-uses-only-for-what-is-liv.patch
 0057-ir3-Avoid-const-operands-that-throttle-MAD-on-A7XX.patch
+0058-tu-Optimize-compute-RAW-barrier-fast-path-on-A7XX.patch

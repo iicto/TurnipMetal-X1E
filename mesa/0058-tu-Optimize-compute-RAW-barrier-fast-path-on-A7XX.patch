@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yy <yy@localhost>
+Date: Wed, 30 Dec 2026 00:23:07 +0800
+Subject: [PATCH] tu: Optimize compute RAW barrier fast path on A7XX
+
+On A7XX compute-to-compute RAW barriers, tu6_emit_flushes emits a WFI before CP_CCHE_INVALIDATE and then a second redundant WFI for TU_CMD_FLAG_WAIT_FOR_IDLE, while 0024 adds CP_WAIT_FOR_ME on every non-zero flush_bits. Elide the duplicate trailing WFI when no intervening packet was emitted after CP_CCHE_INVALIDATE, and throttle CP_WAIT_FOR_ME on small direct compute dispatches using a bounded workgroup/count window (immediate for indirect or >=1024 WGs, flush at >=2048 accumulated WGs or >=15 dispatches) so preemption responsiveness and memory coherency are both preserved.
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 55 ++++++++++++++++++++++++---
+ src/freedreno/vulkan/tu_cmd_buffer.h  |  6 +++
+ 2 files changed, 55 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 1fd1b16..2d0736c 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -486,6 +486,7 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+        * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
+        */
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
++   bool wfi_done = false;
+    if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
+        /* Invalidating UCHE seems to also invalidate CCHE */
+        !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE)) {
+@@ -494,12 +495,17 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+        */
+       tu_cs_emit_wfi(cs);
+       tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
++      wfi_done = true;
+    }
+    if (CHIP == A7XX && (flushes & TU_CMD_FLAG_RTU_INVALIDATE) &&
+-       FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround))
++       FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround)) {
+       tu_emit_rt_workaround<CHIP>(cmd_buffer, cs);
+-   if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES)
++      wfi_done = false;
++   }
++   if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES) {
+       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++      wfi_done = false;
++   }
+    if (emit_subpass_slice_fence) {
+       /* Emit the stronger flushes in sysmem mode. We need this from
+        * experimentation.
+@@ -519,11 +525,15 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+       } else {
+          tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_SUBPASS_FENCE);
+       }
++      wfi_done = false;
+    }
+-   if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE)
++   if ((flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) && !wfi_done)
+       tu_cs_emit_wfi(cs);
+-   if (flushes & TU_CMD_FLAG_WAIT_FOR_ME)
++   if (flushes & TU_CMD_FLAG_WAIT_FOR_ME) {
+       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++      cmd_buffer->state.compute_barrier_wgs = 0;
++      cmd_buffer->state.compute_barrier_count = 0;
++   }
+ }
+ 
+ static void
+@@ -4737,6 +4747,8 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+       u_trace_begin_iterator(&cmd_buffer->rp_trace);
+ 
+    cmd_buffer->state.max_vbs_bound = 0;
++   cmd_buffer->state.compute_barrier_wgs = 0;
++   cmd_buffer->state.compute_barrier_count = 0;
+ 
+    cmd_buffer->vsc_initialized = false;
+    cmd_buffer->prev_fsr_is_null = false;
+@@ -10789,9 +10801,40 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+     * ring. A WAIT_FOR_IDLE breaks this: the CP reads on while it is waited
+     * for, takes about ten dispatches behind it for started and leaves only
+     * when they are all done.
++    *
++    * On small direct dispatches, emitting CP_WAIT_FOR_ME on every barrier
++    * drains the PFP->ME FIFO unnecessarily. Emit it immediately for indirect
++    * or large dispatches, and otherwise once the accumulated window hits the
++    * workgroup or dispatch-count cap so higher-priority rings stay responsive.
+     */
+-   if (cmd->state.cache.flush_bits)
+-      cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
++   if (!in_pass && cmd->state.cache.flush_bits &&
++       !(cmd->state.cache.flush_bits & TU_CMD_FLAG_WAIT_FOR_ME)) {
++      if (info->indirect) {
++         cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
++      } else {
++         uint64_t total = 1;
++         for (unsigned i = 0; i < 3; i++) {
++            uint64_t g = info->blocks[i];
++            if (info->unaligned) {
++               uint64_t ls = local_size[i] ? local_size[i] : 1u;
++               g = DIV_ROUND_UP(g, ls);
++            }
++            if (total >= 1024 || g >= 1024) {
++               total = 1024;
++               break;
++            }
++            total *= g;
++         }
++         if (total >= 1024 ||
++             (uint64_t)cmd->state.compute_barrier_wgs + total >= 2048 ||
++             cmd->state.compute_barrier_count >= 15) {
++            cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
++         } else {
++            cmd->state.compute_barrier_wgs += (uint32_t)total;
++            cmd->state.compute_barrier_count++;
++         }
++      }
++   }
+ 
+    /* TODO: We could probably flush less if we add a compute_flush_bits
+     * bitfield.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 7399438..fbfba34 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -700,6 +700,12 @@ struct tu_cmd_state
+    uint32_t total_renderpasses;
+    uint32_t total_dispatches;
+ 
++   /* Track small compute RAW-barrier dispatches so A7XX can skip redundant
++    * CP_WAIT_FOR_ME stalls while bounding preemption latency.
++    */
++   uint32_t compute_barrier_wgs;
++   uint32_t compute_barrier_count;
++
+    unsigned tile_render_pass_count;
+    bool renderpass_cb_disabled;
+ };

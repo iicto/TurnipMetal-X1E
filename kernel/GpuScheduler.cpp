@@ -163,15 +163,24 @@ GpuJob *GpuScheduler::takeDone()
 bool GpuScheduler::tick()
 {
     if(halted_)return true;
+    enum : uint32_t {HangTicks=5u};
     const unsigned current=rings_->current();
     {
         GpuHeld held(completion_);
         bool alone=true;
+        bool anyStalled=false;
         for(unsigned ring=0;ring<GpuRings::Count;++ring) {
             Lane &lane=lanes_[ring];
             const GpuJob *const job=lane.running.first;
-            alone&=ring==current?job && job->seq==lane.ticked:!job;
+            if(job && job->seq==lane.ticked)++lane.stalled;
+            else lane.stalled=0;
+            alone&=ring==current?job && lane.stalled>=1u:!job;
             lane.ticked=job?job->seq:0;
+            if(job && lane.stalled>=HangTicks)anyStalled=true;
+        }
+        if(anyStalled) {
+            halted_=true;
+            return false;
         }
         if(!alone)return true;
         halted_=lanes_[current].running.first->skipped;
@@ -194,7 +203,7 @@ GpuJob *GpuScheduler::rewind(bool blame,Replay &replay)
             skipped->skipped=true;
             finish(skipped,current);
         } else if(first)first->stood=true;
-        for(Lane &lane:lanes_) {back.add(lane.running);lane.jobs=0;}
+        for(Lane &lane:lanes_) {back.add(lane.running);lane.jobs=0;lane.ticked=0;lane.stalled=0;}
         rest=back.first;
     }
     replay={};

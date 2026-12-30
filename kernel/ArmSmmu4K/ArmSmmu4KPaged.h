@@ -123,6 +123,10 @@ void ArmSmmu4KPagedCancel(ArmSmmu4KPagedSpace *,ArmSmmu4KPagedReservation *);
  * Capacity (the reservation is short). After writes started: BadRange with plan->rolled_back, IoError (poisoned). */
 ArmSmmu4KStatus ArmSmmu4KPagedMap(ArmSmmu4KPagedSpace *,ArmSmmu4KPagedReservation *,uint64_t iova,uint64_t bytes,
     const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,ArmSmmu4KPagedPlan *);
+/* As Map, reserving exactly the pages counted in its overlap check. *pages is the pool's free count on entry, the required
+ * count after a successful check. A short pool returns Capacity before allocating, writing tables or reading any run. */
+ArmSmmu4KStatus ArmSmmu4KPagedMapFromPool(ArmSmmu4KPagedSpace *,size_t *pages,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,ArmSmmu4KPagedPlan *);
 /* Unmap an exactly mapped range (StateMismatch before any write when a leaf is invalid or, with expect, has other attribute bits).
  * Up to capacity emptied tables are unlinked into retired (physical addresses). */
 ArmSmmu4KStatus ArmSmmu4KPagedUnmap(ArmSmmu4KPagedSpace *,uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedAttrs *expect,

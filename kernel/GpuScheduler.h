@@ -87,7 +87,7 @@ private:
         GpuJobList running;
         const GpuConnection *owner=nullptr;            /* of its last job */
         uint64_t busy_since=0;
-        uint32_t ticked=0,jobs=0;
+        uint32_t ticked=0,stalled=0,jobs=0;
         unsigned depth() const {return __atomic_load_n(&jobs,__ATOMIC_RELAXED);}
     };
     GpuSpin completion_;

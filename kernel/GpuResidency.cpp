@@ -166,12 +166,22 @@ IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &requ
     }
     return status;
 }
+void GpuBuffer::unlinkIdle()
+{
+    *idle_at=next;
+    if(next)next->idle_at=idle_at;else owner->idle_last=idle_at;
+    idle_at=nullptr;next=nullptr;
+}
 void GpuDevice::whenIdleLocked(GpuBuffer *b)
 {
     GpuConnection *c=b->owner;
     b->after=c->submitted;
-    if(b->queued)return;
-    b->queued=true;b->next=nullptr;
+    if(b->idle_at) {
+        /* giveBack() stops at the first buffer still in use. */
+        if(!b->next || b->after<=b->next->after)return;
+        b->unlinkIdle();
+    }
+    b->idle_at=c->idle_last;
     *c->idle_last=b;c->idle_last=&b->next;
 }
 IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32_t *before)
@@ -359,9 +369,7 @@ bool GpuDevice::giveBack()
         GpuHeld held(lock_);
         for(GpuConnection *c=connections_;c && !b;c=c->next)if(c->idle && c->idle->after<=doneUpTo(c)) {
             b=c->idle;
-            c->idle=b->next;
-            if(!c->idle)c->idle_last=&c->idle;
-            b->queued=false;
+            b->unlinkIdle();
         }
         if(!b)for(GpuSurface **at=&surfaces_;*at;at=&(*at)->next) {
             GpuSurface *s=*at;
@@ -397,7 +405,7 @@ void GpuDevice::tick()
 void GpuDevice::sweepCall(void *self,void *)
 {
     auto *device=static_cast<GpuDevice *>(self);
-    if(device->scheduler_.complete())device->retired();
+    device->retired();                                 /* place() may already have seen the fence */
     device->probe();
     device->sweep();
 }

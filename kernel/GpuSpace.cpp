@@ -214,22 +214,22 @@ IOReturn GpuSpace::fill(GpuRange *range,const GpuMemory &page,GpuAccess access)
 IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAccess access)
 {
     if(!range->bytes || range->mapped)return kIOReturnBadArgument;
+    const ArmSmmu4KPagedAttrs attrs=attrsOf(access);
     for(;;) {
-        size_t need=0;
+        size_t need;
         {
             GpuHeld held(lock_);
             if(!attached_ || dead_)return kIOReturnNotReady;
-            if(ArmSmmu4KPagedNeed(&space_,range->iova,range->bytes,&need)) {fail();return kIOReturnIOError;}
-            ArmSmmu4KPagedReservation tables{};
-            if(need<=free_pages_ && !ArmSmmu4KPagedReserve(&space_,need,&tables)) {
-                range->attrs=attrsOf(access);
-                ArmSmmu4KPagedPlan plan;
-                const ArmSmmu4KStatus status=ArmSmmu4KPagedMap(&space_,&tables,range->iova,range->bytes,&runs,&range->attrs,&plan);
-                ArmSmmu4KPagedCancel(&space_,&tables);
-                if(status) {fail();return kIOReturnIOError;}
+            need=free_pages_;
+            ArmSmmu4KPagedPlan plan;
+            const ArmSmmu4KStatus status=ArmSmmu4KPagedMapFromPool(&space_,&need,range->iova,range->bytes,&runs,&attrs,&plan);
+            if(!status) {
+                range->attrs=attrs;
                 range->mapped=true;
                 return kIOReturnSuccess;
             }
+            if(status!=ArmSmmu4KCapacity) {fail();return kIOReturnIOError;}
+            if(need<=free_pages_)return kIOReturnNoMemory;
         }
         const IOReturn status=grow(need);
         if(status)return status;
