@@ -66,3 +66,4 @@
 0068-ir3-Avoid-const-operands-that-throttle-MAD-on-A7XX.patch
 0069-tu-Optimize-compute-RAW-barrier-fast-path-on-A7XX.patch
 0070-ir3-Batch-independent-texture-fetches-and-guard-if-c.patch
+0071-tu-Skip-non-texture-formats-in-format_list_has_swaps.patch
