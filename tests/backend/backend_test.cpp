@@ -1915,6 +1915,7 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
         CHECK(run(queue, buffer));
 
         constexpr uint32_t across = DIV_ROUND_UP(size.width, tile.width), down = DIV_ROUND_UP(size.height, tile.height);
+        const bool usesGmem = mode == tileMemory && state(device).tu->physical_device->info->chip >= 8;
         std::vector<int> reached(across * down);
         unsigned dispatches = 0, drawn = 0, condition = 0;
         bool flushed = false, waited = false, dispatched = false;
@@ -1946,12 +1947,12 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
             const uint64_t surface = word(REG_A6XX_RB_MRT_BASE(0)) | uint64_t(word(REG_A6XX_RB_MRT_BASE(0) + 1)) << 32;
             const uint64_t gmemBase = tu_device_from_handle(device->handle)->physical_device->gmem_base;
             CHECK(tu_desc_get_addr<A7XX>(const_cast<uint32_t *>(descriptor(set, 0))) ==
-                  (mode == tileMemory ? gmemBase + word(REG_A6XX_RB_MRT_BASE_GMEM(0)) : surface));
+                  (usesGmem ? gmemBase + word(REG_A6XX_RB_MRT_BASE_GMEM(0)) : surface));
         });
         streams.checkRenderMode = true;
         streams.run(fake::jobs.back());
         CHECK(dispatches && std::ranges::all_of(reached, [](int times) { return times == 1; }));
-        CHECK((dispatches > 1) == (mode == tileMemory) && drawn >= 2 * dispatches);
+        CHECK((dispatches > 1) == usesGmem && drawn >= 2 * dispatches);
         recycle(device, buffer);
         recycle(device, child);
     }
