@@ -894,11 +894,13 @@ std::string withoutTypes(StringRef name) {
     return family;
 }
 
-Emit find(StringRef name) {
+Emit find(StringRef name, bool isOpenCL) {
     const bool fast = llvm::any_of(std::initializer_list<StringRef>{"fast_", "native_", "half_"}, [&](StringRef prefix) { return name.consume_front(prefix); });
     auto &entries = table();
     std::string family = withoutTypes(name);
-    if (!fast && name.ends_with("f32"))
+    // OpenCL 1.2 允许 sqrt/exp/exp10 误差 <= 3 ULP，直接走硬件快速路径以消除 Dekker 展开开销；其余三角/幂函数保持高精度避免破坏校验
+    const bool clFastBuiltin = isOpenCL && (family == "sqrt" || family == "exp" || family == "exp10");
+    if (!fast && !clFastBuiltin && name.ends_with("f32"))
         if (auto it = preciseTable().find(family); it != preciseTable().end()) return it->second;
     if (auto it = entries.find(family); it != entries.end()) return it->second;
     if (auto base = StringRef(family); base.consume_back(".s") || base.consume_back(".u"))
@@ -914,7 +916,7 @@ Emit find(StringRef name) {
 Value emitBuiltin(Translator &t, const llvm::CallInst &call, StringRef name) {
     StringRef bare = name;
     if (!bare.consume_front("air.") && !bare.consume_front("llvm.")) throw Refusal("The function " + name.str() + " is not linked in");
-    auto emit = find(bare);
+    auto emit = find(bare, t.entry.isOpenCL);
     if (!emit) throw Refusal("The function " + name.str() + " is not supported");
     if (bare.starts_with("simd_") || bare.starts_with("simdgroup_")) t.stage.threadExecutionWidth = simdgroupThreads;
     return emit({t, call, bare});

@@ -459,7 +459,8 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::FAdd: return {fit(nir_fadd(&b, fp(0), fp(1)), t)};
     case I::FSub: return {fit(nir_fsub(&b, fp(0), fp(1)), t)};
     case I::FMul: return {fit(nir_fmul(&b, fp(0), fp(1)), t)};
-    case I::FDiv: return {fit(cast<llvm::FPMathOperator>(i).hasAllowReciprocal() ? nir_fdiv(&b, fp(0), fp(1)) : precise::divide(&b, fp(0), fp(1)), t)};
+    // OpenCL 1.2 允许 fdiv 误差 <= 2.5 ULP，走硬件 rcp+mul 避免 28 指令 Dekker 展开；Metal 路径保持不变
+    case I::FDiv: return {fit((entry.isOpenCL || cast<llvm::FPMathOperator>(i).hasAllowReciprocal()) ? nir_fdiv(&b, fp(0), fp(1)) : precise::divide(&b, fp(0), fp(1)), t)};
     case I::FRem: return {fmod(&b, x(0), x(1), t)};
     case I::FNeg: return {fit(nir_fneg(&b, fp(0)), t)};
     case I::Add: return {nir_iadd(&b, x(0), x(1))};
