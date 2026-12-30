@@ -89,20 +89,12 @@ bool isUniformSlot(nir_def *def, std::unordered_map<nir_def *, bool> &memo) {
     }
     case nir_instr_type_alu: {
         auto *alu = nir_instr_as_alu(instr);
-        switch (alu->op) {
-        case nir_op_fddx: case nir_op_fddy: case nir_op_fddx_fine: case nir_op_fddy_fine:
-        case nir_op_fddx_coarse: case nir_op_fddy_coarse:
-            uniform = false;
-            break;
-        default:
-            uniform = true;
-            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
-                if (!isUniformSlot(alu->src[i].src.ssa, memo)) {
-                    uniform = false;
-                    break;
-                }
-            break;
-        }
+        uniform = true;
+        for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+            if (!isUniformSlot(alu->src[i].src.ssa, memo)) {
+                uniform = false;
+                break;
+            }
         break;
     }
     default:
