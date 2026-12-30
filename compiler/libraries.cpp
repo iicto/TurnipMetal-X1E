@@ -58,6 +58,7 @@ public:
         auto *value = declared.hasLocalLinkage() ? nullptr : exported(library->getNamedGlobal(declared.getName()));
         if (!value) return false;
         map[value] = &declared;
+        declared.setConstant(value->isConstant());
         declared.setInitializer(mapped(value->getInitializer()));
         initialize();
         return true;
@@ -124,12 +125,17 @@ std::unique_ptr<llvm::Module> readModule(std::span<const uint8_t> bitcode, std::
         all.emplace_back(parse(bitcodeOf(text(libraries.subspan(sizeof size, size))), "dynamic library", context), *module);
     }
     if (all.empty()) return module;
-    // The first library that has a name wins. What comes along is added at the end of the list, and gets its turn.
+    // Bind globals in the first library that exports them before cloning functions that use them.
+    // A global can bring a constructor, and a function can bring more globals.
     const auto define = [&](auto &declared) {
-        if (declared.isDeclaration()) (void)llvm::any_of(all, [&](Library &library) { return library.define(declared); });
+        return declared.isDeclaration() && llvm::any_of(all, [&](Library &library) { return library.define(declared); });
     };
-    for (auto &function : module->functions()) define(function);
-    for (auto &global : module->globals()) define(global);
+    bool progress;
+    do {
+        progress = false;
+        for (auto &global : module->globals()) progress |= define(global);
+        for (auto &function : module->functions()) progress |= define(function);
+    } while (progress);
     for (auto &library : all) library.finish();
     return module;
 }

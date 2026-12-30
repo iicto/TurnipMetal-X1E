@@ -3,6 +3,9 @@
 // where it is called.
 #include "builtins.h"
 
+#include <algorithm>
+#include <llvm/ADT/DenseSet.h>
+
 namespace compiler {
 
 void Translator::dispatch(llvm::ArrayRef<const llvm::Function *> functions, nir_def *handle, llvm::function_ref<void(const llvm::Function &)> then) {
@@ -25,10 +28,34 @@ void Translator::dispatch(llvm::ArrayRef<const llvm::Function *> functions, nir_
     b.cursor = nir_after_block(after);
 }
 
+using TypePairs = llvm::SmallDenseSet<std::pair<const llvm::Type *, const llvm::Type *>>;
+
+// A library's call and its callback can use distinct LLVM types for the same named structure.
+static bool sameCallType(const llvm::Type *a, const llvm::Type *b, TypePairs &seen) {
+    if (a == b) return true;
+    if (a->getTypeID() != b->getTypeID()) return false;
+    if (a->isIntegerTy()) return a->getIntegerBitWidth() == b->getIntegerBitWidth();
+    if (a->isPointerTy()) return a->getPointerAddressSpace() == b->getPointerAddressSpace();
+    if (a->isFunctionTy()) {
+        if (a->isFunctionVarArg() != b->isFunctionVarArg()) return false;
+    } else if (auto *s = llvm::dyn_cast<llvm::StructType>(a)) {
+        auto *t = llvm::cast<llvm::StructType>(b);
+        if (s->isOpaque() || t->isOpaque() || s->isPacked() != t->isPacked()) return false;
+        if (!seen.insert({a, b}).second) return true;
+    } else if (a->isArrayTy()) {
+        if (a->getArrayNumElements() != b->getArrayNumElements()) return false;
+    } else if (auto *v = llvm::dyn_cast<llvm::VectorType>(a)) {
+        if (v->getElementCount() != llvm::cast<llvm::VectorType>(b)->getElementCount()) return false;
+    } else return a->isVoidTy() || a->isFloatingPointTy();
+    return std::ranges::equal(a->subtypes(), b->subtypes(), [&](auto *x, auto *y) { return sameCallType(x, y, seen); });
+}
+
 Value Translator::callThroughTable(const llvm::CallInst &c) {
     std::vector<const llvm::Function *> callable;
-    for (auto *f : entry.linked)
-        if (f->getFunctionType() == c.getFunctionType()) callable.push_back(f);
+    for (auto *f : entry.linked) {
+        TypePairs seen;
+        if (sameCallType(f->getFunctionType(), c.getFunctionType(), seen)) callable.push_back(f);
+    }
     // What nothing can be called from, for want of a function or of the depth that the pipeline allows, is not reached.
     if (callable.empty()) return zero(c.getType());
     if (throughTables > key.deeperCalls) {
@@ -36,7 +63,9 @@ Value Translator::callThroughTable(const llvm::CallInst &c) {
         return zero(c.getType());
     }
     std::vector<Value> arguments;
-    for (auto &a : c.args()) arguments.push_back(get(a));
+    const unsigned fixed = c.getFunctionType()->getNumParams();
+    for (unsigned i = 0; i < fixed; ++i) arguments.push_back(get(c.getArgOperand(i)));
+    if (c.getFunctionType()->isVarArg()) arguments.push_back(variableArguments(c, fixed));
     Leaves result;
     if (!c.getType()->isVoidTy()) addLeaves(c.getType(), false, result);
     unsigned at = 0;

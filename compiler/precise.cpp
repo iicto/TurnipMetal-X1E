@@ -4,6 +4,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <iterator>
+#include <utility>
 
 namespace compiler::precise {
 namespace {
@@ -60,14 +61,30 @@ nir_def *quotientScale(nir_builder *b, nir_def *greater) { return nir_bcsel(b, n
 nir_def *divide(nir_builder *b, nir_def *x, nir_def *y) {
     Exact exact(b);
     if (x->bit_size == 16) return nir_f2f16_rtne(b, nir_fdiv(b, nir_f2f32(b, x), nir_f2f32(b, y)));
-    // Both are scaled where the reciprocal would be zero, or product() would overflow or lose parts: 2^52 brings the least number above 2^-76.
-    nir_def *n = nir_fabs(b, x), *d = nir_fabs(b, y);
-    nir_def *scale = nir_bcsel(b, nir_flt_imm(b, nir_fmin(b, n, d), 0x1p-76), nir_imm_float(b, 0x1p52), quotientScale(b, nir_fmax(b, n, d)));
-    x = nir_fmul(b, x, scale);
-    y = nir_fmul(b, y, scale);
-    nir_def *inverse = nir_frcp(b, y), *q = nir_fmul(b, x, inverse);
-    nir_def *closer = nir_fadd(b, q, nir_fmul(b, less(b, x, product(b, q, y)), inverse));
-    return nir_bcsel(b, within(b, q, -102, 128), closer, q);
+    // A subnormal is its bits times 2^-149. Normalize those bits before frexp so neither the reciprocal nor product() loses places.
+    auto split = [&](nir_def *v) {
+        nir_def *m = exponentAndMantissa(b, v), *tiny = nir_ult_imm(b, m, 1 << 23);
+        m = nir_bcsel(b, tiny, nir_u2f32(b, m), m);
+        nir_def *e = nir_frexp_exp(b, m);
+        return std::pair{nir_frexp_sig(b, m), nir_bcsel(b, tiny, nir_iadd_imm(b, e, -149), e)};
+    };
+    auto [n, en] = split(x);
+    auto [d, ed] = split(y);
+    // The leading bit supplies one biased exponent unit. Count in units of the last bit, at least 2^-149.
+    // A shift of -2 already rounds every ratio of significands (< 2) to zero.
+    nir_def *delta = nir_isub(b, en, ed);
+    nir_def *exponent = nir_imax_imm(b, nir_isub(b, nir_iadd_imm(b, delta, 126), nir_b2i32(b, nir_flt(b, n, d))), 0);
+    n = nir_ldexp(b, n, nir_imax_imm(b, nir_isub(b, nir_iadd_imm(b, delta, 149), exponent), -2));
+    nir_def *inverse = nir_frcp(b, d), *q = nir_fmul(b, n, inverse);
+    nir_def *closer = nir_fadd(b, q, nir_fmul(b, less(b, n, product(b, q, d)), inverse));
+    nir_def *whole = nir_fround_even(b, closer), *bits = nir_f2u32(b, whole);
+    // Comparing the remainder with half the divisor avoids rounding a correction onto a midpoint.
+    nir_def *rest = less(b, n, product(b, whole, d)), *size = nir_fabs(b, rest), *half = nir_fmul_imm(b, d, 0.5);
+    nir_def *tie = nir_iand(b, nir_feq(b, size, half), nir_i2b(b, nir_iand_imm(b, bits, 1)));
+    nir_def *step = nir_bcsel(b, nir_flt_imm(b, rest, 0), nir_imm_int(b, -1), nir_imm_int(b, 1));
+    bits = nir_bcsel(b, nir_ior(b, nir_flt(b, half, size), tie), nir_iadd(b, bits, step), bits);
+    bits = nir_bcsel(b, nir_uge_imm(b, exponent, 254), nir_imm_float(b, INFINITY), nir_iadd(b, nir_ishl_imm(b, exponent, 23), bits));
+    return nir_ixor(b, nir_bcsel(b, within(b, q, -126, 128), bits, q), signOf(b, nir_ixor(b, x, y)));
 }
 
 nir_def *squareRoot(nir_builder *b, nir_def *x) {
@@ -76,8 +93,48 @@ nir_def *squareRoot(nir_builder *b, nir_def *x) {
     return nir_bcsel(b, nir_iand(b, within(b, x, -76, 100), nir_fgt_imm(b, x, 0)), closer, root);
 }
 
-// Exact where the quotient is below 2^23.
 nir_def *remainder(nir_builder *b, nir_def *x, nir_def *y) {
+    // Leave the leading bit in the significand. Finite exponents then run from 0 (including subnormals) through 254 - 1.
+    auto exponent = [&](nir_def *v) { return nir_imax_imm(b, nir_iadd_imm(b, nir_ushr_imm(b, v, 23), -1), 0); };
+    nir_def *n = exponentAndMantissa(b, x), *d = exponentAndMantissa(b, y), *en = exponent(n), *ed = exponent(d);
+    nir_def *divisor = nir_umax_imm(b, nir_isub(b, d, nir_ishl_imm(b, ed, 23)), 1), *delta = nir_isub(b, en, ed);
+    // Reduce by multiples of the divisor scaled by powers of 256. A 24-bit residue leaves eight bits free in a word.
+    nir_def *significand = nir_isub(b, n, nir_ishl_imm(b, en, 23));
+    auto *residue = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_UINT, x->num_components), "residue");
+    auto *counter = nir_local_variable_create(b->impl, glsl_uint_type(), "shift");
+    const unsigned mask = nir_component_mask(x->num_components);
+    nir_store_var(b, residue, nir_umod(b, nir_ishl(b, significand, nir_iand_imm(b, delta, 7)), divisor), mask);
+    nir_store_var(b, counter, nir_imm_int(b, 8), 1);
+
+    // As in Translator::repeatWhile, the function is still unstructured until nir_lower_goto_ifs.
+    nir_block *again = nir_block_create(b->impl), *body = nir_block_create(b->impl), *after = nir_block_create(b->impl);
+    for (auto *block : {again, body, after}) {
+        exec_list_push_tail(&b->impl->body, &block->cf_node.node);
+        exec_list_push_tail(&b->impl->cf_tree_order, &block->cf_tree_order);
+        block->cf_node.parent = &b->impl->cf_node;
+    }
+    nir_goto(b, again);
+    b->cursor = nir_after_block(again);
+    nir_def *i = nir_load_var(b, counter), *active = nir_ige(b, delta, i);
+    nir_goto_if(b, body, nir_bany(b, active), after);
+    b->cursor = nir_after_block(body);
+    nir_def *before = nir_load_var(b, residue);
+    nir_store_var(b, residue, nir_bcsel(b, active, nir_umod(b, nir_ishl_imm(b, before, 8), divisor), before), mask);
+    nir_store_var(b, counter, nir_iadd_imm(b, i, 8), 1);
+    nir_goto(b, again);
+    b->cursor = nir_after_block(after);
+
+    nir_def *rest = nir_load_var(b, residue);
+    nir_def *shift = nir_umin(b, ed, nir_isub_imm(b, 23, nir_ufind_msb(b, rest)));
+    nir_def *bits = nir_iadd(b, nir_ishl_imm(b, nir_isub(b, ed, shift), 23), nir_ishl(b, rest, shift));
+    bits = nir_bcsel(b, nir_ieq_imm(b, rest, 0), nir_imm_int(b, 0), bits);
+    nir_def *result = nir_bcsel(b, nir_ult(b, n, d), x, nir_ior(b, bits, signOf(b, x)));
+    nir_def *invalid = nir_ior(b, nir_uge_imm(b, n, 0x7f800000), nir_ior(b, nir_ieq_imm(b, d, 0), nir_uge_imm(b, d, 0x7f800001)));
+    return nir_bcsel(b, invalid, nir_imm_float(b, NAN), result);
+}
+
+// Exact where the quotient is below 2^23.
+static nir_def *smallRemainder(nir_builder *b, nir_def *x, nir_def *y) {
     Exact exact(b);
     nir_def *n = nir_fabs(b, x), *d = nir_fabs(b, y), *rest = less(b, n, product(b, nir_ftrunc(b, nir_fdiv(b, n, d)), d));
     rest = nir_bcsel(b, nir_flt_imm(b, rest, 0), nir_fadd(b, rest, d), rest);
@@ -89,8 +146,8 @@ nir_def *halfRemainder(nir_builder *b, nir_def *x, nir_def *y) {
     Exact exact(b);
     // Finite half magnitudes are below 2^16 and nonzero ones at least 2^-24. Reduce in two steps so each quotient is below 2^20.
     nir_def *d = nir_f2f32(b, y);
-    nir_def *rest = remainder(b, nir_f2f32(b, x), nir_fmul_imm(b, d, 0x1p20));
-    return nir_f2f16_rtne(b, remainder(b, rest, d));
+    nir_def *rest = smallRemainder(b, nir_f2f32(b, x), nir_fmul_imm(b, d, 0x1p20));
+    return nir_f2f16_rtne(b, smallRemainder(b, rest, d));
 }
 
 // A bfloat significand is an eight-bit integer times a power of two. Even a float quotient can overflow before truncation.
@@ -181,9 +238,12 @@ Wave wave(nir_builder *b, nir_def *radians) {
 
 Wave waveOfHalfTurns(nir_builder *b, nir_def *halfTurns) {
     Exact exact(b);
-    nir_def *x = nir_fabs(b, halfTurns), *quarters = nir_fround_even(b, nir_fmul_imm(b, x, 2)), *r = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul_imm(b, quarters, 0.5)), M_PI);
+    // With 24 significant bits every finite magnitude from 2^24 on is an even integer.
+    nir_def *x = nir_bcsel(b, within(b, halfTurns, 24, 128), nir_imm_float(b, 0), nir_fabs(b, halfTurns));
+    nir_def *quarters = nir_fround_even(b, nir_fmul_imm(b, x, 2)), *r = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul_imm(b, quarters, 0.5)), M_PI);
     nir_def *whole = nir_fmul_imm(b, nir_ffloor(b, nir_fmul_imm(b, quarters, 0.25)), 4);
-    Wave result = waveInQuadrant(b, r, nir_f2i32(b, nir_fsub(b, quarters, whole)));
+    nir_def *quadrant = nir_bcsel(b, nir_fisfinite(b, x), nir_fsub(b, quarters, whole), nir_imm_float(b, 0));
+    Wave result = waveInQuadrant(b, r, nir_f2i32(b, quadrant));
     return {nir_ixor(b, result.sine, signOf(b, halfTurns)), result.cosine};
 }
 

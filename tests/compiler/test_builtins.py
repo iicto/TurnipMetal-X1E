@@ -71,7 +71,7 @@ UNARY = {
     'asinh': (SMALL + [100.0, 1e-3], math.asinh, 1e-5), 'acosh': ([1.0, 1.5, 2.0, 10.0, 100.0], math.acosh, 1e-5),
     'atanh': ([0.0, 0.01, 0.1, -0.2, 0.3, 0.5, -0.9, 0.99], math.atanh, 1e-5),
     'cbrt': (GENERAL, lambda x: math.copysign(abs(x) ** (1 / 3), x), 1e-5), 'log1p': (SMALL + [1e-6, -0.75, 100.0], lambda x: math.log1p(x) if x > -1 else nan, 1e-5),
-    'expm1': (SMALL + [1e-6, 20.0, -20.0], math.expm1, 1e-5), 'logb': ([0.0, 0.3, 1.0, -7.5, 1024.0], lambda x: math.frexp(x)[1] - 1.0 if x else -inf, 0),
+    'expm1': (SMALL + [1e-6, 7.22265625, 20.0, -20.0], math.expm1, 1e-5), 'logb': ([0.0, 0.3, 1.0, -7.5, 1024.0], lambda x: math.frexp(x)[1] - 1.0 if x else -inf, 0),
     'asinpi': (UNIT, lambda x: math.asin(x) / math.pi, 1e-5), 'acospi': (UNIT, lambda x: math.acos(x) / math.pi, 1e-5), 'atanpi': (GENERAL, lambda x: math.atan(x) / math.pi, 1e-6),
 }
 CASES = {f'{prefix}{name}.f32': ([F], F, [(x,) for x in xs], f, tolerance) for name, (xs, f, tolerance) in UNARY.items() for prefix in ('', 'fast_')}
@@ -84,7 +84,8 @@ CASES |= {
     'hypot.f32': ([F, F], F, pairs([0.0, 3.0, -1e30], [0.0, -4.0, 1e30]), math.hypot, 1e-6), 'mad.f32': ([F, F, F], F, [(2.0, 3.0, 4.0)], lambda x, y, z: x * y + z, 0),
     'pown.f32': ([F, I], F, pairs([0.5, 2.0, -3.0], [-2, 0, 3]), math.pow, 1e-5),
     'rootn.f32': ([F, I], F, [(8.0, 3), (-8.0, 3), (4.0, -2), (-4.0, 2)], lambda x, n: math.copysign(abs(x) ** (1 / n), x) if x > 0 or n % 2 else nan, 1e-5),
-    'remainder.f32': ([F, F], F, pairs([5.5, -5.5, 7.0], [2.0, -3.0]), math.remainder, 1e-5),
+    'remainder.f32': ([F, F], F, pairs([5.5, -5.5, 7.0], [2.0, -3.0]) + [(3.5, 0.2), (-3.5, 0.2), (3.5, -0.2), (1.75, 0.7),
+                                                                       (1.5, 1.0), (2.5, 1.0), (1.0, 1.5)], math.remainder, 0),
     'mul24.s.i32': ([I, I], I, [(-300, 7), (4000, 2000)], lambda x, y: x * y, 0), 'mad24.u.i32': ([I, I, I], I, [(300, 7, 5), (4000, 2000, -1)], lambda x, y, z: x * y + z, 0),
     'any_msb.v3i32': (['<3 x i32>'], I, [((0, 1, -1),), ((0, 1, 2),)], lambda x: int(min(x) < 0), 0), 'all_msb.v3i32': (['<3 x i32>'], I, [((-1, 1, -1),), ((-1, -2, -3),)], lambda x: int(max(x) < 0), 0),
     'pow.f32': ([F, F], F, pairs([0.5, 1.0, 2.0, 10.0], [-2.0, 0.0, 0.5, 3.0]) + [(-2.0, 3.0), (-2.0, 2.0), (-2.0, 0.0), (0.0, 2.0)], math.pow, 1e-5),
@@ -227,6 +228,7 @@ PRECISE = {
     'acosh': ([(abs(x),) for x in between(1, 3) + spread(1.0000002, 1e30)], math.acosh, 4),
     'sinh': ([(x,) for x in between(-10, 10)], math.sinh, 4), 'cosh': ([(x,) for x in between(-10, 10)], math.cosh, 4),
     'pow': ([(abs(x), y) for x, y in zip(spread(0.01, 100), between(-19, 19))] + [(1 + x / 1000, 2000.0) for x in range(1, 40)] + [(3.0, 2.0), (-2.0, 3.0), (1.0, 7.0)], math.pow, 16),
+    'tanh': ([(x,) for x in between(-10, 10) + [0.25150254368782043, -0.528419554233551, single(math.atanh(0.5))]], math.tanh, 5),
 }
 
 
@@ -343,6 +345,24 @@ class Builtins(unittest.TestCase):
                 worst = max((abs(g - expected(*row)) / 2.0 ** (max(math.frexp(expected(*row))[1], -125) - 24), row, g) for row, g in zip(zip(*(air.unpack(F, air.pack(F, c)) for c in columns)), got))
                 self.assertLessEqual(worst[0], limit, worst)
 
+    def test_fmod_across_exponents(self):
+        large, tiny = float.fromhex('0x1.fffffep127'), 2.0 ** -149
+        rows = [(2**28, 3), (-2**28, 3), (-2**28, -2), (large, 2**-126), (large, 11 * tiny), (5 * tiny, 2 * tiny), (-tiny, 1), (-1, inf)]
+        invalid = [(1, 0), (inf, 3), (nan, 1), (1, nan)]
+        self.assertBits('fmod.f32', [F, F], F, rows + invalid, [math.fmod(x, y) for x, y in rows] + [nan] * len(invalid), 32)
+        # Gaps of 1, 7, 8 and 253 bits. The shorter reductions must stop changing while the last lane continues.
+        row = ((-9, 2**9, 2**10, large), (7, 7, 7, 11 * tiny))
+        self.check({'fmod.v4f32': ([V4, V4], V4, [row], lambda x, y: tuple(map(math.fmod, x, y)), 0)})
+
+    def test_large_half_turns(self):
+        large = float.fromhex('0x1.fffffep127')
+        rows = [(2**24 - 1,), (2**24,), (2**127,), (-2**127,), (large,), (-large,), (inf,), (-inf,), (nan,)]
+        self.assertBits('sinpi.f32', [F], F, rows, [-0.0, 0.0, 0.0, -0.0, 0.0, -0.0, nan, nan, nan], 32)
+        self.assertBits('cospi.f32', [F], F, rows, [-1.0, 1.0, 1.0, 1.0, 1.0, 1.0, nan, nan, nan], 32)
+        mixed = [((0.5, inf, nan, 1.0),)]
+        self.check({'sinpi.v4f32': ([V4], V4, mixed, lambda x: (1.0, nan, nan, -0.0), 0),
+                    'cospi.v4f32': ([V4], V4, mixed, lambda x: (-0.0, nan, nan, -1.0), 0)})
+
     def test_half_fmod(self):
         # 2050 - 3 * 683 loses one in half. The last quotient exceeds the precision of single.
         columns = [[2050, -2050, -6, 65504, 65504], [3, -3, 2, 0.5, 1029 * 2**-23]]
@@ -361,8 +381,11 @@ class Builtins(unittest.TestCase):
     def test_division_across_exponents(self):
         """By numbers so large that the hardware takes their reciprocal for zero, and so small that a product loses its last places."""
         small, large = 2.0 ** -126, float.fromhex('0x1.fffffep127')
+        # The last three quotients are two subnormal ties and a normal just above a midpoint.
         rows = [(1e38, 2e38), (3e38, -3e38), (2, 2.0 ** 127), (-5, large), (3e38, 1.5), (large, 1), (large, 3), (1, 2.0 ** 126),
-                (small, small), (3 * small, 5 * small), (small, 1), (1, small), (1e-15, 7e-37), (-1, 3e-37)]
+                (small, small), (3 * small, 5 * small), (small, 1), (1, small), (1e-15, 7e-37), (-1, 3e-37),
+                (5, 3 * 2**103), (-5, 3 * 2**126), (1, large), (large, large), (small, 2**-149),
+                (5 * 2**-149, 2), (7 * 2**-149, 2), (0xfffefc, 0xffdf7f)]
         rows = [(single(x), single(y)) for x, y in rows]
         got, = self.evaluate('%r0 = fdiv float %x0, %x1', [F, F], [F], list(zip(*rows)))
         for (x, y), g in zip(rows, got):
@@ -396,11 +419,36 @@ class Builtins(unittest.TestCase):
                 want_bits = struct.unpack(fmt_u, struct.pack(fmt_f, want))[0]
                 self.assertEqual(got_bits, want_bits, f'{name}{row}: got {actual!r} ({got_bits:#x}), want {want!r} ({want_bits:#x})')
 
+    def test_tanh_limits(self):
+        for t, width in [(F, 32), (H, 16)]:
+            with self.subTest(t):
+                self.assertBits(f'tanh.f{width}', [t], t, [(nan,), (-inf,), (-0.0,), (0.0,), (inf,)], [nan, -1.0, -0.0, 0.0, 1.0], width)
+
+    def test_tanh_of_half(self):
+        inputs = [i / 2048 for i in range(-2048, 2048)]
+        got, = self.evaluate('%r0 = call half @air.tanh.f16(half %x0)', [H], [H], [inputs], 'declare half @air.tanh.f16(half)', threads=64)
+        for x, y in zip(inputs, got):
+            want = math.tanh(x)
+            self.assertLessEqual(abs(y - want), 2.0 ** (max(math.frexp(want)[1], -13) - 11), x)
+
     def test_round_signed_zero(self):
         rows = [(-0.5,), (-0.25,), (-0.0,), (0.0,), (0.25,), (0.5,)]
         for name, kind, width in (('round.f32', F, 32), ('round.f16', H, 16)):
             with self.subTest(name):
                 self.assertBits(name, [kind], kind, rows, [-1.0, -0.0, -0.0, 0.0, 0.0, 1.0], width)
+
+    def test_remainder_bits(self):
+        tiny, large = 2.0 ** -149, float.fromhex('0x1.fffffep127')
+        rows = [(0.0, -2.0), (-0.0, 2.0), (-4.0, 2.0), (-3.5, inf), (tiny, large), (3 * tiny, 2 * tiny),
+                (large, 11 * tiny), (large, 2.0 ** 127), (2.0 ** 100, 3.0)]
+        invalid = [(1.0, 0.0), (0.0, -0.0), (inf, 1.0), (-inf, inf), (nan, 1.0), (1.0, nan)]
+        self.assertBits('remainder.f32', [F, F], F, rows + invalid, [math.remainder(x, y) for x, y in rows] + [nan] * len(invalid), 32)
+
+    def test_remainder_mixed_lanes(self):
+        x, y = (3.5, 1.5, -4.0, 2.0 ** 100), (single(0.2), 1.0, 2.0, 3.0)
+        got, = self.evaluate('%r0 = call <4 x float> @air.remainder.v4f32(<4 x float> %x0, <4 x float> %x1)', [V4, V4], [V4], [[x], [y]],
+                             'declare <4 x float> @air.remainder.v4f32(<4 x float>, <4 x float>)')
+        self.assertEqual(air.pack(V4, got), air.pack(V4, [tuple(map(math.remainder, x, y))]))
 
     def test_power_signed_zero_bits(self):
         """Odd powers and odd roots of -0.0 preserve the sign bit without breaking even/fractional cases."""
@@ -489,6 +537,21 @@ class Builtins(unittest.TestCase):
 
     def test_fast_math_chooses_the_number_beside_nan(self):
         self.check({name: CASES[name] for name in ('fmin.f32', 'fmax.f32', 'saturate.f32')}, flags='fast')
+
+    def test_nextafter(self):
+        for t, width, precision, least, largest in [(F, 32, 24, 2**-149, (2 - 2**-23) * 2**127),
+                                                    (H, 16, 11, 2**-24, 65504)]:
+            up, down = 1 + 2**(1 - precision), 1 - 2**-precision
+            with self.subTest(t):
+                self.assertBits(f'nextafter.f{width}', [t, t], t,
+                                [(0.0, -0.0), (-0.0, 0.0), (0.0, -1), (-0.0, 1), (1, 1), (1, 0), (-1, -2),
+                                 (largest, inf), (-inf, 0), (inf, inf), (nan, 1), (1, nan)],
+                                [-0.0, 0.0, -least, least, 1, down, -up, inf, -largest, inf, nan, nan], width)
+            with self.subTest(t, lanes=4):
+                v, op = f'<4 x {t}>', f'air.nextafter.v4f{width}'
+                cols = [[(1, -1, 0.0, -0.0)], [(2, 0, -0.0, 0.0)]]
+                got, = self.evaluate(f'%r0 = call {v} @{op}({v} %x0, {v} %x1)', [v, v], [v], cols, f'declare {v} @{op}({v}, {v})')
+                self.assertEqual(air.pack(v, got), air.pack(v, [(up, -down, -0.0, 0.0)]))
 
     def test_counts_of_zero(self):
         self.check(ZERO_IS_DEFINED, ', i1 false')

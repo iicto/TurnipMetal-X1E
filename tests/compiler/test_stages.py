@@ -1102,6 +1102,7 @@ class Patches(unittest.TestCase):
         self.assertEqual([1, 3, 5], [self.segments(quad(n), ODD) for n in (1, 2.5, 5)])
         self.assertEqual([2, 4, 6], [self.segments(quad(n), EVEN) for n in (1, 2.5, 5.5)])
         self.assertEqual(4, self.segments(quad(8), scale=0.5))
+        self.assertEqual(4, self.segments(quad(4), POW2, scale=1.000244140625))  # The scale rounds to 1 in half precision.
         self.assertEqual(6, self.segments(quad(8), most=6.0))
 
     def test_each_edge_has_its_own_factor(self):
@@ -1335,6 +1336,65 @@ ret %struct.pair %r }"""
         with self.assertRaisesRegex(lab.Refused, 'both'):
             self.run_with(self.TABLE + library.replace('WHAT', 'i32'), main=main)
 
+    def test_a_library_calls_a_callback_returning_a_structure(self):
+        """The library has its own pair type. Inlining the packed alternative would reach @nowhere."""
+        main = air.kernel('%r0 = call i32 @apply(ptr @set_second, i32 %i)', [], ['i32'], """%pair = type { i32, i32 }
+declare i32 @apply(ptr, i32)
+define %pair @set_second(%pair %p, i32 %x) {
+%r = insertvalue %pair %p, i32 %x, 1
+ret %pair %r }
+declare void @nowhere()
+define <{ i32, i32 }> @packed(%pair %p, i32 %x) {
+call void @nowhere()
+ret <{ i32, i32 }> zeroinitializer }
+!air.visible = !{!1}
+!1 = !{ptr @packed}""")
+        library = """%pair = type { i32, i32 }
+define i32 @apply(ptr %f, i32 %x) {
+%p = call %pair %f(%pair { i32 42, i32 0 }, i32 %x)
+%a = extractvalue %pair %p, 0
+%b = extractvalue %pair %p, 1
+%r = sub i32 %a, %b
+ret i32 %r }"""
+        self.assertEqual([42, 41], self.run_with(library, main=main))
+
+    def test_a_variadic_callback_without_extra_arguments(self):
+        main = air.kernel('%r0 = call i32 @apply(ptr @add, i32 %i)', [], ['i32'], """%box = type { i32 }
+declare i32 @apply(ptr, i32)
+define i32 @add(%box %b, i32 %x, ...) {
+%base = extractvalue %box %b, 0
+%r = add i32 %base, %x
+ret i32 %r }""")
+        library = """%box = type { i32 }
+define i32 @apply(ptr %f, i32 %x) {
+%r = call i32 (%box, i32, ...) %f(%box { i32 42 }, i32 %x)
+ret i32 %r }"""
+        self.assertEqual([42, 43], self.run_with(library, main=main))
+
+    def test_a_variadic_callback_reads_its_extra_arguments(self):
+        main = air.kernel('%r0 = call i32 @apply(ptr @adjust, i32 %i)', [], ['i32'], """%box = type { i32 }
+declare i32 @apply(ptr, i32)
+declare void @llvm.va_start.p0(ptr)
+declare void @llvm.va_end.p0(ptr)
+define i32 @adjust(%box %b, ...) {
+%base = extractvalue %box %b, 0
+%list = alloca ptr
+call void @llvm.va_start.p0(ptr %list)
+%first = load ptr, ptr %list
+%wide = load i64, ptr %first
+%a = trunc i64 %wide to i32
+%second = getelementptr i64, ptr %first, i64 1
+%x = load i32, ptr %second
+call void @llvm.va_end.p0(ptr %list)
+%sum = add i32 %base, %a
+%r = sub i32 %sum, %x
+ret i32 %r }""")
+        library = """%box = type { i32 }
+define i32 @apply(ptr %f, i32 %x) {
+%r = call i32 (%box, ...) %f(%box { i32 42 }, i64 5, i32 %x)
+ret i32 %r }"""
+        self.assertEqual([47, 46], self.run_with(library, main=main))
+
     def test_program_scope_values_are_made_first(self):
         library = self.TABLE + """@made = internal addrspace(2) global i32 0
 define internal void @make() { store i32 44, ptr addrspace(2) @made
@@ -1371,6 +1431,36 @@ ret i32 %r }}"""
     def test_what_no_library_has_is_refused_by_name(self):
         with self.assertRaisesRegex(lab.Refused, 'shared'):
             self.run_with(self.TABLE)
+
+    def test_a_global_brings_its_constructor_and_its_imports(self):
+        main = air.kernel('%r0 = load i32, ptr addrspace(2) @made', [], ['i32'], '@made = external addrspace(2) constant i32')
+        library = """@made = addrspace(2) global i32 0
+@answer = addrspace(2) constant i32 44
+declare i32 @init()
+define internal void @make() {
+%v = call i32 @init()
+store i32 %v, ptr addrspace(2) @made
+ret void }
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @make, ptr null }]"""
+        other = """@answer = external addrspace(2) constant i32
+define i32 @init() { %v = load i32, ptr addrspace(2) @answer
+ret i32 %v }"""
+        self.assertEqual([44, 44], self.run_with(library, other, main=main))
+
+    def test_a_function_and_the_kernel_share_the_selected_global(self):
+        main = air.kernel("""%a = call i32 @read()
+%b = load i32, ptr addrspace(2) @made
+%r0 = add i32 %a, %b""", [], ['i32'], """declare i32 @read()
+@made = external addrspace(2) constant i32""")
+        library = """@made = addrspace(2) global i32 0
+define internal void @make() { store i32 44, ptr addrspace(2) @made
+ret void }
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @make, ptr null }]
+define i32 @read() { %v = load i32, ptr addrspace(2) @made
+ret i32 %v }"""
+        other = '@made = addrspace(2) constant i32 7'
+        self.assertEqual([88, 88], self.run_with(library, other, main=main))
+        self.assertEqual([51, 51], self.run_with(other, library, main=main))
 
 
 if __name__ == '__main__':
