@@ -65,3 +65,4 @@
 0067-nir-copy_prop_vars-Skip-unrelated-arrays-at-barriers.patch
 0068-ir3-Avoid-const-operands-that-throttle-MAD-on-A7XX.patch
 0069-tu-Optimize-compute-RAW-barrier-fast-path-on-A7XX.patch
+0070-ir3-Batch-independent-texture-fetches-and-guard-if-c.patch
