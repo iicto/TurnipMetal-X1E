@@ -121,7 +121,8 @@ public:
                 uint32_t pair[2] = {0u, 0u};
                 if (b.bytes() != 0) {
                     pair[0] = b.buffer ? [b.buffer isamSlot] : b.isamSlot;
-                    pair[1] = uint32_t(uint64_t(b.buffer ? 0u : b.isamBaseOffset) + b.offset);
+                    // 存 dword 偏移以便 NIR 侧 shl 2 后让 ir3_nir_lower_io_offsets 彻底消除 >> 2
+                    pair[1] = uint32_t((uint64_t(b.buffer ? 0u : b.isamBaseOffset) + b.offset) >> 2);
                 }
                 memcpy(address++, pair, sizeof pair);
             } else {

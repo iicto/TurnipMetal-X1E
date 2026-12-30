@@ -92,6 +92,7 @@ class StageArguments;
     VkPipeline _pipeline;
     StageInterface _kernel;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
+    NSUInteger _fitting;                               // the threads this code has registers for
     uint32_t _threadgroupBytes;                        // that the function declares itself
     uint32_t _imageblockBytes;                         // of a pixel
     shader::DivParam _divParams[shader::maxDivSpecs];  // 可特化的运行时常量除数参数反射

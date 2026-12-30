@@ -74,7 +74,7 @@ uint32_t reservePool(Device *, uint32_t count);
 uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
 void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
-constexpr uint64_t maxIsamBufferBytes = 0x7FFFFFF0ULL; // A7XX R16_UINT buffer view 元素数上限约 2 GiB
+constexpr uint64_t maxIsamBufferBytes = 0x0FFFFFE0ULL; // A7XX 1D texel buffer R16_UINT 硬件上限 27-bit texels，取 32B 对齐安全值
 uint32_t reserveStorageBuffer(Device *, uint64_t address, VkDeviceSize bytes);
 void writeStorageBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes);
 struct TextureSlots { uint32_t first, apart; };        // of one texture, see shader::writableSlot

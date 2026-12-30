@@ -662,6 +662,81 @@ void applyAndReflectDivSpecs(nir_shader *nir, const shader::CompileKey &key, sha
     }
 }
 
+// 仅允许确定无符号非负的 32-bit 偏移，拒绝 i2i64 / ishr 有符号扩展与大步长乘法截断。
+bool extractDelta32Rec(nir_builder &b, nir_def *delta, bool emit, unsigned depth, nir_def *&outOff32) {
+    if (!delta || depth > 8u || delta->bit_size != 64u || delta->num_components != 1u) return false;
+    nir_instr *ins = nir_def_instr(delta);
+    if (!ins) return false;
+    if (ins->type == nir_instr_type_load_const) {
+        const uint64_t c = nir_instr_as_load_const(ins)->value[0].u64;
+        if (c > 0x7FFFFFFFULL) return false;
+        if (emit) outOff32 = nir_imm_int(&b, uint32_t(c));
+        return true;
+    }
+    if (ins->type != nir_instr_type_alu) return false;
+    const auto *alu = nir_instr_as_alu(ins);
+    if (alu->op == nir_op_mov) {
+        return extractDelta32Rec(b, alu->src[0].src.ssa, emit, depth + 1u, outOff32);
+    }
+    if (alu->op == nir_op_u2u64) {
+        nir_def *s = alu->src[0].src.ssa;
+        if (s->bit_size == 32u && s->num_components == 1u) {
+            if (emit) outOff32 = s;
+            return true;
+        }
+        return false;
+    }
+    if (alu->op == nir_op_pack_64_2x32_split) {
+        nir_def *lo = alu->src[0].src.ssa;
+        nir_def *hi = alu->src[1].src.ssa;
+        if (lo->bit_size != 32u || hi->bit_size != 32u ||
+            lo->num_components != 1u || hi->num_components != 1u) return false;
+        if (nir_def_instr(hi)->type == nir_instr_type_load_const &&
+            nir_instr_as_load_const(nir_def_instr(hi))->value[0].u32 == 0u) {
+            if (emit) outOff32 = lo;
+            return true;
+        }
+        return false;
+    }
+    if (alu->op == nir_op_ishl) {
+        nir_instr *si = nir_def_instr(alu->src[1].src.ssa);
+        if (!si || si->type != nir_instr_type_load_const) return false;
+        const uint64_t shift = nir_instr_as_load_const(si)->value[0].u64;
+        if (shift > 4u) return false;
+        nir_def *lhs32 = nullptr;
+        if (!extractDelta32Rec(b, alu->src[0].src.ssa, emit, depth + 1u, lhs32)) return false;
+        if (emit) outOff32 = shift == 0u ? lhs32 : nir_ishl_imm(&b, lhs32, uint32_t(shift));
+        return true;
+    }
+    if (alu->op == nir_op_iadd || alu->op == nir_op_ior) {
+        nir_def *a32 = nullptr;
+        nir_def *b32 = nullptr;
+        if (!extractDelta32Rec(b, alu->src[0].src.ssa, emit, depth + 1u, a32)) return false;
+        if (!extractDelta32Rec(b, alu->src[1].src.ssa, emit, depth + 1u, b32)) return false;
+        if (emit) outOff32 = alu->op == nir_op_iadd ? nir_iadd(&b, a32, b32) : nir_ior(&b, a32, b32);
+        return true;
+    }
+    if (alu->op == nir_op_imul) {
+        nir_def *a = alu->src[0].src.ssa, *c = alu->src[1].src.ssa;
+        nir_def *var = nullptr;
+        uint64_t stride = 0;
+        if (nir_def_instr(c)->type == nir_instr_type_load_const) {
+            stride = nir_instr_as_load_const(nir_def_instr(c))->value[0].u64;
+            var = a;
+        } else if (nir_def_instr(a)->type == nir_instr_type_load_const) {
+            stride = nir_instr_as_load_const(nir_def_instr(a))->value[0].u64;
+            var = c;
+        }
+        if (var && stride >= 1u && stride <= 256ULL) {
+            nir_def *var32 = nullptr;
+            if (!extractDelta32Rec(b, var, emit, depth + 1u, var32)) return false;
+            if (emit) outOff32 = stride == 1u ? var32 : nir_imul_imm(&b, var32, uint32_t(stride));
+            return true;
+        }
+    }
+    return false;
+}
+
 // 1.5 将确定只读且所有派生地址均能安全降级为 32-bit 偏移的 buffer slot 提升为 bindless load_ssbo（走 TPL1 L1 isam.v）
 bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key, shader::CompiledStage &stage) {
     if (optDisabled(key, shader::optDisableRoSsboIsam, "TURNIP_DISABLE_RO_SSBO_ISAM")) return false;
@@ -669,63 +744,8 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
     const WriteSummary ws = scanBufferWrites(nir, stage.arguments);
     if (ws.hasDeviceBarrier || ws.hasUnknownWrite) return false;
 
-    // 仅允许确定无符号非负的 32-bit 偏移，拒绝 i2i64 / ishr 有符号扩展与大步长乘法截断。
-    auto extractDelta32 = [&](nir_builder &b, nir_def *delta, bool emit, nir_def *&outOff32) -> bool {
-        if (!delta || delta->bit_size != 64u || delta->num_components != 1u) return false;
-        nir_instr *ins = nir_def_instr(delta);
-        if (!ins) return false;
-        if (ins->type == nir_instr_type_load_const) {
-            const uint64_t c = nir_instr_as_load_const(ins)->value[0].u64;
-            if (c > 0x7FFFFFFFULL) return false;
-            if (emit) outOff32 = nir_imm_int(&b, uint32_t(c));
-            return true;
-        }
-        if (ins->type != nir_instr_type_alu) return false;
-        const auto *alu = nir_instr_as_alu(ins);
-        if (alu->op == nir_op_u2u64) {
-            nir_def *s = alu->src[0].src.ssa;
-            if (s->bit_size == 32u && s->num_components == 1u) {
-                if (emit) outOff32 = s;
-                return true;
-            }
-            return false;
-        }
-        if (alu->op == nir_op_pack_64_2x32_split) {
-            nir_def *lo = alu->src[0].src.ssa;
-            nir_def *hi = alu->src[1].src.ssa;
-            if (lo->bit_size != 32u || hi->bit_size != 32u) return false;
-            if (nir_def_instr(hi)->type == nir_instr_type_load_const &&
-                nir_instr_as_load_const(nir_def_instr(hi))->value[0].u32 == 0u) {
-                if (emit) outOff32 = lo;
-                return true;
-            }
-            return false;
-        }
-        if (alu->op == nir_op_imul) {
-            nir_def *a = alu->src[0].src.ssa, *c = alu->src[1].src.ssa;
-            nir_def *var = nullptr;
-            uint64_t stride = 0;
-            if (nir_def_instr(c)->type == nir_instr_type_load_const) {
-                stride = nir_instr_as_load_const(nir_def_instr(c))->value[0].u64;
-                var = a;
-            } else if (nir_def_instr(a)->type == nir_instr_type_load_const) {
-                stride = nir_instr_as_load_const(nir_def_instr(a))->value[0].u64;
-                var = c;
-            }
-            if (var && stride > 0u && stride <= 256ULL) {
-                nir_instr *vi = nir_def_instr(var);
-                if (vi && vi->type == nir_instr_type_alu &&
-                    nir_instr_as_alu(vi)->op == nir_op_u2u64 &&
-                    nir_instr_as_alu(vi)->src[0].src.ssa->bit_size == 32u) {
-                    if (emit) {
-                        nir_def *idx32 = nir_instr_as_alu(vi)->src[0].src.ssa;
-                        outOff32 = stride == 1u ? idx32 : nir_imul_imm(&b, idx32, uint32_t(stride));
-                    }
-                    return true;
-                }
-            }
-        }
-        return false;
+    auto extractDelta32 = [](nir_builder &b, nir_def *delta, bool emit, nir_def *&outOff32) -> bool {
+        return extractDelta32Rec(b, delta, emit, 0u, outOff32);
     };
 
     struct RecordLoadRec {
@@ -876,6 +896,7 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
                             const unsigned nc = uintr->def.num_components;
                             const unsigned alignBytes = bs / 8u;
                             if ((bs != 16u && bs != 32u) || nc < 1u || nc > 4u ||
+                                (nir_intrinsic_access(uintr) & ACCESS_VOLATILE) != 0 ||
                                 nir_intrinsic_align_mul(uintr) < alignBytes ||
                                 (nir_intrinsic_align_offset(uintr) % alignBytes) != 0u) {
                                 slotSafe = false;
@@ -906,20 +927,22 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
         }
         if (!slotSafe || plan.empty()) continue;
 
-        // 执行改写：record 槽位低 32 位为 heapSlot，高 32 位为 baseByteOff
+        // 执行改写：record 槽位低 32 位为 heapSlot，高 32 位为 baseDwordOff
         stage.arguments.isamBuffers |= (1u << slot);
         for (auto &item : plan) {
             nir_function_impl *impl = nir_cf_node_get_function(&item.first.recLoad->instr.block->cf_node);
             nir_builder b = nir_builder_at(nir_after_instr(&item.first.recLoad->instr));
             nir_def *heapSlot = nullptr;
-            nir_def *baseByteOff = nullptr;
+            nir_def *baseDwordOff = nullptr;
             if (item.first.isVec2x32) {
                 heapSlot = nir_channel(&b, &item.first.recLoad->def, 0);
-                baseByteOff = nir_channel(&b, &item.first.recLoad->def, 1);
+                baseDwordOff = nir_channel(&b, &item.first.recLoad->def, 1);
             } else {
                 heapSlot = nir_unpack_64_2x32_split_x(&b, &item.first.recLoad->def);
-                baseByteOff = nir_unpack_64_2x32_split_y(&b, &item.first.recLoad->def);
+                baseDwordOff = nir_unpack_64_2x32_split_y(&b, &item.first.recLoad->def);
             }
+            // 显式左移 2 位还原字节基址，供 ir3_nir_lower_io_offsets 证明 4B 对齐并消除 >> 2
+            nir_def *baseByteOff = nir_ishl_imm(&b, baseDwordOff, 2);
             nir_def *ssboRef = nir_vec2(&b, nir_imm_int(&b, 0), heapSlot);
 
             for (auto &term : item.second) {
@@ -944,7 +967,8 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
                         totalOff = nir_iadd(&b, totalOff, idxOff);
                     }
                 }
-                const auto acc = gl_access_qualifier(nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                // 清除 ACCESS_COHERENT，确保 ir3 发出走 TPL1 L1 纹理缓存的 isam.v
+                const auto acc = gl_access_qualifier((nir_intrinsic_access(intr) & ~ACCESS_COHERENT) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
                 nir_def *rep = nir_load_ssbo(&b, intr->def.num_components, intr->def.bit_size,
                                              ssboRef, totalOff,
                                              .access = acc,

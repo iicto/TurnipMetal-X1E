@@ -86,12 +86,25 @@ bool Dispatches::placeImageblock(AdrenoComputePipeline *pipeline, const uint32_t
 void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect) {
     if (!_pipeline) return _recording.fail(@"a dispatch without a compute pipeline");
     if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments->coded(_pipeline->_kernel.arguments) in:_recording];
+    if (!_coded) return;
     const uint32_t *size = asked.threadsPerThreadgroup;
-    AdrenoComputePipeline *fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_recording];
+    const uint64_t threads = uint64_t(size[0]) * uint64_t(size[1]) * uint64_t(size[2]);
+    // 零开销快路径：无特化且工作组适配的常规 kernel 跳过三次方法派发
+    const bool needTpgCheck = !threads || threads > _coded->_fitting ||
+        (_coded->_requiredThreads.width == 0 &&
+         (_coded->_tpgSpecFlags & (shader::tpgSpecWgsIdiv | shader::tpgSpecWgsLoop |
+                                   shader::tpgSpecHasSpills | shader::tpgSpecHasBarrier |
+                                   shader::tpgSpecHasLoop)) != 0);
+    AdrenoComputePipeline *fitting = needTpgCheck
+        ? [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_recording]
+        : _coded;
     if (!fitting) return;
-    fitting = [fitting pipelineForDivSpecs:*_arguments in:_recording];
-    if (const uint32_t bad = _arguments->noIsamMask(fitting->_kernel.arguments))
-        fitting = [fitting pipelineForNoIsamBuffers:(fitting->_noIsamBuffers | bad) in:_recording];
+    if (fitting->_divParamCount != 0 && !fitting->_hasDivSpecs)
+        fitting = [fitting pipelineForDivSpecs:*_arguments in:_recording];
+    if (fitting->_kernel.arguments.isamBuffers != 0) {
+        if (const uint32_t bad = _arguments->noIsamMask(fitting->_kernel.arguments))
+            fitting = [fitting pipelineForNoIsamBuffers:(fitting->_noIsamBuffers | bad) in:_recording];
+    }
     if (!fitting) return;
     const shader::Arguments &used = fitting->_kernel.arguments;
     const bool hasImageblock = used.threadgroupBuffers >> shader::imageblockMemory;
