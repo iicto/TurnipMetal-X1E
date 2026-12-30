@@ -17,6 +17,7 @@
 
 #include <mach/mach_time.h>
 #include "darwin/backend/device.h"
+#include "tu_cmd_buffer.h"
 #include "tu_image.h"
 #include "tu_pipeline.h"
 #include "tu_util.h"
@@ -1925,6 +1926,41 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
         for (VkCommandBuffer buffer : buffers)
             recycle(device, buffer);
     }
+
+    // End streams within a command buffer so that a single buffer can fill a job.
+    const auto split = [&](const std::vector<unsigned> &sizes, size_t jobs) {
+        std::vector<VkCommandBuffer> buffers;
+        for (unsigned size : sizes) {
+            VkCommandBuffer buffer = commands();
+            tu_cs *cs = &tu_cmd_buffer_from_handle(buffer)->cs;
+            for (unsigned i = 1; i < size; i++) {
+                tu_cs_end(cs);
+                tu_cs_begin(cs);
+                tu_cs_emit_wfi(cs);
+            }
+            CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS && cs->entry_count == size);
+            buffers.push_back(buffer);
+        }
+        const EventPoint signals[] = {{event, value(event) + 1}};
+        const size_t before = fake::jobs.size();
+        const uint64_t done = submit(device, queue, buffers, {}, {}, signals);
+        CHECK(fake::jobs.size() == before + jobs);
+        if (jobs)
+            CHECK(done == fake::jobs.back().value && value(event) == signals[0].value);
+        else
+            CHECK(!done);
+        for (size_t i = 0; i < jobs; i++) {
+            const fake::Job &job = fake::jobs[before + i];
+            CHECK(job.ibs.size() == sizes[i] && job.signals.size() == (i + 1 == jobs));
+        }
+        for (VkCommandBuffer buffer : buffers)
+            recycle(device, buffer);
+    };
+    split({1, 255, 1}, 3);
+    split({254, 1}, 2);
+    split({255}, 0);
+    split({256}, 0);
+    split({255, 255}, 0);
     freeEvent(device, event);
     vkDestroyPipeline(device->handle, pipeline, nullptr);
     destroy(target);
