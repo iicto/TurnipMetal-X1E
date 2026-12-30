@@ -1168,6 +1168,7 @@ static void commandsBringPipelines(Queue *queue) {
             }
             for (auto *of : {&registers, &others}) {
                 of->erase(REG_A7XX_SP_UPDATE_CNTL);
+                of->erase(REG_A6XX_RB_SAMPLE_COUNTER_CNTL);
                 for (uint32_t n = 0; n < 10; n++) of->erase(REG_A7XX_SP_SHARED_CONSTANT_GFX(n));
                 for (uint32_t n = 0; n < 3; n++) of->erase(REG_A6XX_VFD_VERTEX_BUFFER_STRIDE(n));
             }
