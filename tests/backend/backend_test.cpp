@@ -21,6 +21,7 @@
 #include <mach/mach_time.h>
 #include "darwin/backend/device.h"
 #include "tu_cmd_buffer.h"
+#include "tu_formats.h"
 #include "tu_image.h"
 #include "tu_pipeline.h"
 #include "tu_util.h"
@@ -462,8 +463,11 @@ static void mutableFormatListsUseUbwc() {
         VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_SFLOAT,
     };
 
-    // A830 Mesa keeps 8-bit color linear and cannot compress R64_UINT. Keep
-    // these Vulkan class checks explicit, then require UBWC for supported classes.
+    // A830 Mesa keeps 8-bit color linear and cannot compress R64_UINT. A740 lacks
+    // ubwc_all_formats_compatible, so broad mutable format lists stay UBWC only
+    // when all listed formats share a compatible UBWC compression mode.
+    const struct fd_dev_info *info_dev = state(device).tu->physical_device->info;
+    const bool allFormatsCompatible = info_dev->props.ubwc_all_formats_compatible;
     VkDeviceSize listed, plain;
     CHECK(!mutableImageUsesUbwc(VK_FORMAT_R8_UNORM, formats8, &listed));
     CHECK(!mutableImageUsesUbwc(VK_FORMAT_A8_UNORM, formats8Alpha, &listed));
@@ -473,9 +477,21 @@ static void mutableFormatListsUseUbwc() {
              std::pair{VK_FORMAT_R32G32_UINT, std::span<const VkFormat>(formats64)},
              std::pair{VK_FORMAT_R32G32B32A32_UINT, std::span<const VkFormat>(formats128)},
          }) {
-        CHECK(mutableImageUsesUbwc(base, formats, &listed));
+        const VkImageFormatListCreateInfo list = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+            .viewFormatCount = uint32_t(formats.size()),
+            .pViewFormats = formats.data(),
+        };
+        const bool expectUbwc = allFormatsCompatible || tu6_mutable_format_list_ubwc_compatible(info_dev, &list);
         CHECK(mutableImageUsesUbwc(base, std::span(&base, 1), &plain));
-        CHECK(listed == plain);
+        CHECK(mutableImageUsesUbwc(base, formats, &listed) == expectUbwc);
+        if (expectUbwc) CHECK(listed == plain);
+    }
+    if (!allFormatsCompatible) {
+        static constexpr VkFormat rgbaTwins[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+        static constexpr VkFormat bgraTwins[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+        CHECK(mutableImageUsesUbwc(VK_FORMAT_R8G8B8A8_UNORM, rgbaTwins));
+        CHECK(mutableImageUsesUbwc(VK_FORMAT_B8G8R8A8_UNORM, bgraTwins));
     }
     CHECK(!mutableImageUsesUbwc(VK_FORMAT_R32G32_UINT, formats64WithR64, &listed));
 
@@ -488,7 +504,9 @@ static void mutableFormatListsUseUbwc() {
         VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
     };
     VkDeviceSize compressed, linear;
-    CHECK(mutableImageUsesUbwc(VK_FORMAT_R32_UINT, formats32, &compressed));
+    CHECK(mutableImageUsesUbwc(VK_FORMAT_R32_UINT,
+                               allFormatsCompatible ? std::span<const VkFormat>(formats32) : std::span(&formats32[0], 1),
+                               &compressed));
     CHECK(!mutableImageUsesUbwc(VK_FORMAT_R32_UINT, formats32WithRgb9E5, &linear));
     CHECK(compressed != linear);
     CHECK(!mutableImageUsesUbwc(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, formats32WithRgb9E5));
