@@ -147,6 +147,28 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *data) {
 
 // Subgroup/quad communication, lane queries, or subgroup barriers must stay aligned with threadsize_base
 // so splitWaves() and hardware wave width never diverge on double-threadsize GPUs (A7XX).
+// 跳过含 ray_query、copy_deref 或函数调用的计算着色器，避免在 tu_compile_nir 前置 pass 之前提前降级 global deref。
+bool canEarlyLowerComputeGlobal(const nir_shader *shader) {
+    if (!shader || shader->info.internal) return false;
+    nir_foreach_function_impl(impl, shader) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type == nir_instr_type_call) return false;
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+                case nir_intrinsic_copy_deref:
+                case nir_intrinsic_rq_initialize:
+                case nir_intrinsic_rq_load:
+                    return false;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool usesSubgroupOps(const nir_shader *shader) {
     nir_foreach_function_impl(impl, shader) {
         nir_foreach_block(block, impl) {
@@ -239,12 +261,18 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
         NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, &uniformMemo);
         tu_preprocess_nir(&compiler, s, &k);
         if (which == MESA_SHADER_COMPUTE) {
-            NIR_PASS(_, s, nir_convert_address_format, nir_var_mem_global,
-                     nir_address_format_64bit_global,
-                     nir_address_format_64bit_global_32bit_offset);
-            NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_global,
-                     nir_address_format_64bit_global_32bit_offset);
-            optimizeComputeNir(s, key, stage);
+            const char *disableOptEnv = std::getenv("TURNIP_DISABLE_COMPUTE_OPT");
+            const bool disableComputeOpt =
+                (key.optDisableFlags & shader::optDisableComputeOpt) != 0u ||
+                (disableOptEnv && disableOptEnv[0] == '1');
+            if (!disableComputeOpt && canEarlyLowerComputeGlobal(s)) {
+                NIR_PASS(_, s, nir_convert_address_format, nir_var_mem_global,
+                         nir_address_format_64bit_global,
+                         nir_address_format_64bit_global_32bit_offset);
+                NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_global,
+                         nir_address_format_64bit_global_32bit_offset);
+                optimizeComputeNir(s, key, stage);
+            }
         }
     }
 
@@ -254,7 +282,8 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     // dispatches more all the same.
     nir_shader *&compute = nir[MESA_SHADER_COMPUTE];
     const char *disableLowOccEnv = std::getenv("TURNIP_DISABLE_CS_SINGLE_LOW_OCC");
-    const bool allowLowOccRetry = !(disableLowOccEnv && disableLowOccEnv[0] == '1') &&
+    const bool allowLowOccRetry = (key.optDisableFlags & shader::optDisableCsSingleLowOcc) == 0u &&
+                                  !(disableLowOccEnv && disableLowOccEnv[0] == '1') &&
                                   compute && keys[MESA_SHADER_COMPUTE].real_wavesize == IR3_SINGLE_OR_DOUBLE;
     nir_shader *spare = compute && compute->info.workgroup_size_variable && !maxTotalThreads ? nir_shader_clone(nullptr, compute) : nullptr;
     nir_shader *lowOccSpare = allowLowOccRetry ? nir_shader_clone(nullptr, compute) : nullptr;

@@ -73,6 +73,19 @@ constexpr uint8_t tpgSpecHasSpills  = 1u << 2;
 constexpr uint8_t tpgSpecHasBarrier = 1u << 3;
 constexpr uint8_t tpgSpecHasLoop    = 1u << 4;
 
+// CompileKey::optDisableFlags 位定义（由驱动侧读取环境变量并编入 CompileKey，确保穿透 MTLCompilerService 与 Metal 磁盘缓存）
+constexpr uint32_t optDisableComputeOpt     = 1u << 0;  // TURNIP_DISABLE_COMPUTE_OPT
+constexpr uint32_t optDisableUboDivSpec     = 1u << 1;  // TURNIP_DISABLE_UBO_DIV_SPEC
+constexpr uint32_t optDisableRoSsboIsam     = 1u << 2;  // TURNIP_DISABLE_RO_SSBO_ISAM
+constexpr uint32_t optDisableRoGlobal       = 1u << 3;  // TURNIP_DISABLE_RO_GLOBAL
+constexpr uint32_t optDisableLsr            = 1u << 4;  // TURNIP_DISABLE_LSR
+constexpr uint32_t optDisableFlattenRoIf    = 1u << 5;  // TURNIP_DISABLE_FLATTEN_RO_IF
+constexpr uint32_t optDisableUnroll4        = 1u << 6;  // TURNIP_DISABLE_UNROLL4
+constexpr uint32_t optDisableIorToIadd      = 1u << 7;  // TURNIP_DISABLE_IOR_TO_IADD
+constexpr uint32_t optDisableAddrImul24     = 1u << 8;  // 默认禁用；仅 TURNIP_ENABLE_ADDR_IMUL24=1 时清零
+constexpr uint32_t optDisableSinkLoopSfu    = 1u << 9;  // TURNIP_DISABLE_SINK_LOOP_SFU
+constexpr uint32_t optDisableCsSingleLowOcc = 1u << 10; // TURNIP_DISABLE_CS_SINGLE_LOW_OCC
+
 // Everything outside the function itself that its machine code depends on.
 struct CompileKey {                                    // and after it the files of dynamic libraries, a uint32_t with its size before each
     Stage stage;
@@ -88,7 +101,7 @@ struct CompileKey {                                    // and after it the files
     Tessellation tessellation;     // vertex
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes
     uint32_t noIsamBuffers;        // compute: 禁用 RO-SSBO-ISAM 提升的 buffer slot 位掩码
-    uint32_t reservedKey;          // 保持无 padding 的 8 字节对齐
+    uint32_t optDisableFlags;      // compute: optDisable* 位掩码（穿透 XPC 与缓存）
     uint32_t varyings[32];         // vertex, mesh: CompiledStage::varyings of the fragment function
     DivSpec divSpecs[maxDivSpecs]; // compute: 运行时常量除数特化（valid==0 表示未启用）
 

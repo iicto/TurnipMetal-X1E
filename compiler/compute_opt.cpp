@@ -23,6 +23,10 @@ bool envDisabled(const char *name) {
     return e && e[0] == '1';
 }
 
+bool optDisabled(const shader::CompileKey &key, uint32_t flag, const char *envName) {
+    return (key.optDisableFlags & flag) != 0u || envDisabled(envName);
+}
+
 bool isBlockInLoop(const nir_block *blk, const nir_loop *loop) {
     for (const nir_cf_node *p = blk ? blk->cf_node.parent : nullptr; p; p = p->parent) {
         if (p == &loop->cf_node) return true;
@@ -330,17 +334,7 @@ void applyAndReflectDivSpecs(nir_shader *nir, const shader::CompileKey &key, sha
         }
     }
 
-    if (envDisabled("TURNIP_DISABLE_UBO_DIV_SPEC")) return;
-
-    // 统一标记计算着色器是否包含循环（供 CS-TPG-SPEC 判定复杂度）
-    nir_foreach_function_impl(impl, nir) {
-        std::vector<nir_loop *> allLoops;
-        collectLoopsInCfList(&impl->body, allLoops, false);
-        if (!allLoops.empty()) {
-            stage.tpgSpecFlags |= shader::tpgSpecHasLoop;
-            break;
-        }
-    }
+    if (optDisabled(key, shader::optDisableUboDivSpec, "TURNIP_DISABLE_UBO_DIV_SPEC")) return;
 
     // 反射可变工作组大小是否参与除法或循环控制（供 CS-TPG-SPEC 使用）
     if (nir->info.workgroup_size_variable) {
@@ -670,12 +664,12 @@ void applyAndReflectDivSpecs(nir_shader *nir, const shader::CompileKey &key, sha
 
 // 1.5 将确定只读且所有派生地址均能安全降级为 32-bit 偏移的 buffer slot 提升为 bindless load_ssbo（走 TPL1 L1 isam.v）
 bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key, shader::CompiledStage &stage) {
-    if (envDisabled("TURNIP_DISABLE_RO_SSBO_ISAM")) return false;
+    if (optDisabled(key, shader::optDisableRoSsboIsam, "TURNIP_DISABLE_RO_SSBO_ISAM")) return false;
     if (nir->info.stage != MESA_SHADER_COMPUTE || stage.arguments.buffersApart) return false;
     const WriteSummary ws = scanBufferWrites(nir, stage.arguments);
     if (ws.hasDeviceBarrier || ws.hasUnknownWrite) return false;
 
-    // 检查是否可安全将一个 64-bit iadd 的 delta 转为 32-bit 字节偏移表达式
+    // 仅允许确定无符号非负的 32-bit 偏移，拒绝 i2i64 / ishr 有符号扩展与大步长乘法截断。
     auto extractDelta32 = [&](nir_builder &b, nir_def *delta, bool emit, nir_def *&outOff32) -> bool {
         if (!delta || delta->bit_size != 64u || delta->num_components != 1u) return false;
         nir_instr *ins = nir_def_instr(delta);
@@ -688,7 +682,7 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
         }
         if (ins->type != nir_instr_type_alu) return false;
         const auto *alu = nir_instr_as_alu(ins);
-        if (alu->op == nir_op_u2u64 || alu->op == nir_op_i2i64) {
+        if (alu->op == nir_op_u2u64) {
             nir_def *s = alu->src[0].src.ssa;
             if (s->bit_size == 32u && s->num_components == 1u) {
                 if (emit) outOff32 = s;
@@ -705,11 +699,6 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
                 if (emit) outOff32 = lo;
                 return true;
             }
-            if (nir_def_instr(hi)->type == nir_instr_type_alu &&
-                nir_instr_as_alu(nir_def_instr(hi))->op == nir_op_ishr) {
-                if (emit) outOff32 = lo;
-                return true;
-            }
             return false;
         }
         if (alu->op == nir_op_imul) {
@@ -723,10 +712,10 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
                 stride = nir_instr_as_load_const(nir_def_instr(a))->value[0].u64;
                 var = c;
             }
-            if (var && stride <= 0x7FFFFFFFULL) {
+            if (var && stride > 0u && stride <= 256ULL) {
                 nir_instr *vi = nir_def_instr(var);
                 if (vi && vi->type == nir_instr_type_alu &&
-                    (nir_instr_as_alu(vi)->op == nir_op_u2u64 || nir_instr_as_alu(vi)->op == nir_op_i2i64) &&
+                    nir_instr_as_alu(vi)->op == nir_op_u2u64 &&
                     nir_instr_as_alu(vi)->src[0].src.ssa->bit_size == 32u) {
                     if (emit) {
                         nir_def *idx32 = nir_instr_as_alu(vi)->src[0].src.ssa;
@@ -739,41 +728,33 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
         return false;
     };
 
+    struct RecordLoadRec {
+        nir_intrinsic_instr *intr;
+        uint32_t off;
+        uint32_t readBytes;
+    };
+    std::vector<RecordLoadRec> allRecordLoads;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(blk, impl) {
+            nir_foreach_instr(ins, blk) {
+                if (ins->type != nir_instr_type_intrinsic) continue;
+                auto *intr = nir_instr_as_intrinsic(ins);
+                if (intr->intrinsic != nir_intrinsic_load_global &&
+                    intr->intrinsic != nir_intrinsic_load_global_offset) continue;
+                uint64_t addrOff = 0;
+                if (!matchRecordAddrPlusOffset(intr->src[0].ssa, addrOff)) continue;
+                uint32_t off = 0;
+                if (!matchRecordLoadByteOffset(intr, off)) return false;  // 存在动态偏移读参数记录，保守放弃
+                const uint32_t readBytes = intr->def.num_components * (intr->def.bit_size / 8u);
+                allRecordLoads.push_back({intr, off, readBytes});
+            }
+        }
+    }
+
     struct RecordLoadInfo {
         nir_def *basePtr;              // 64-bit pointer def (pack_64_2x32 or load_global_offset/load_global 64-bit)
         nir_intrinsic_instr *recLoad;  // 原始读取 record 槽位的指令
         bool isVec2x32;
-    };
-
-    auto matchSlotBaseLoad = [&](nir_instr *ins, uint32_t targetByteOff, RecordLoadInfo &out) -> bool {
-        if (ins->type == nir_instr_type_intrinsic) {
-            auto *intr = nir_instr_as_intrinsic(ins);
-            uint32_t off = 0;
-            if ((intr->intrinsic == nir_intrinsic_load_global_offset || intr->intrinsic == nir_intrinsic_load_global) &&
-                intr->def.bit_size == 64u && intr->def.num_components == 1u &&
-                matchRecordLoadByteOffset(intr, off) && off == targetByteOff) {
-                out = {&intr->def, intr, false};
-                return true;
-            }
-            return false;
-        }
-        if (ins->type == nir_instr_type_alu) {
-            auto *alu = nir_instr_as_alu(ins);
-            if (alu->op == nir_op_pack_64_2x32) {
-                nir_instr *vi = nir_def_instr(alu->src[0].src.ssa);
-                if (vi && vi->type == nir_instr_type_intrinsic) {
-                    auto *intr = nir_instr_as_intrinsic(vi);
-                    uint32_t off = 0;
-                    if ((intr->intrinsic == nir_intrinsic_load_global_offset || intr->intrinsic == nir_intrinsic_load_global) &&
-                        intr->def.bit_size == 32u && intr->def.num_components == 2u &&
-                        matchRecordLoadByteOffset(intr, off) && off == targetByteOff) {
-                        out = {&alu->def, intr, true};
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
     };
 
     struct TermLoad {
@@ -789,21 +770,55 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
         if (slot >= 31u) continue;
         const uint32_t recOff = stage.arguments.bufferOffset(slot);
 
+        // 全覆盖校验：所有与 [recOff, recOff + 8) 重叠的参数记录读取必须完整对齐并严格匹配可改写形态
+        bool slotSafe = true;
         std::vector<RecordLoadInfo> bases;
-        nir_foreach_function_impl(impl, nir) {
-            nir_foreach_block(blk, impl) {
-                nir_foreach_instr(ins, blk) {
-                    RecordLoadInfo info{};
-                    if (matchSlotBaseLoad(ins, recOff, info)) {
-                        bases.push_back(info);
-                    }
-                }
+        for (const auto &rec : allRecordLoads) {
+            const uint64_t recEnd = uint64_t(rec.off) + rec.readBytes;
+            if (rec.off >= recOff + 8u || recEnd <= recOff) continue;
+            if (rec.off != recOff || rec.readBytes != 8u) {
+                slotSafe = false;
+                break;
             }
+            if (rec.intr->def.bit_size == 64u && rec.intr->def.num_components == 1u) {
+                bases.push_back({&rec.intr->def, rec.intr, false});
+                continue;
+            }
+            if (rec.intr->def.bit_size == 32u && rec.intr->def.num_components == 2u) {
+                unsigned useCount = 0;
+                nir_alu_instr *packAlu = nullptr;
+                nir_foreach_use_including_if(u, &rec.intr->def) {
+                    ++useCount;
+                    if (useCount > 1u || nir_src_is_if(u)) {
+                        slotSafe = false;
+                        break;
+                    }
+                    nir_instr *ui = nir_src_use_instr(u);
+                    if (!ui || ui->type != nir_instr_type_alu) {
+                        slotSafe = false;
+                        break;
+                    }
+                    auto *alu = nir_instr_as_alu(ui);
+                    if (alu->op != nir_op_pack_64_2x32 ||
+                        alu->def.bit_size != 64u || alu->def.num_components != 1u) {
+                        slotSafe = false;
+                        break;
+                    }
+                    packAlu = alu;
+                }
+                if (!slotSafe || useCount != 1u || !packAlu) {
+                    slotSafe = false;
+                    break;
+                }
+                bases.push_back({&packAlu->def, rec.intr, true});
+                continue;
+            }
+            slotSafe = false;
+            break;
         }
-        if (bases.empty()) continue;
+        if (!slotSafe || bases.empty()) continue;
 
         // 对全部 basePtr 做传递 use 安全性验证
-        bool slotSafe = true;
         std::vector<std::pair<RecordLoadInfo, std::vector<TermLoad>>> plan;
         for (const auto &base : bases) {
             struct Work {
@@ -868,7 +883,9 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
                             }
                             if (uintr->intrinsic == nir_intrinsic_load_global_offset) {
                                 const uint32_t shift = nir_intrinsic_offset_shift(uintr);
-                                if (shift > 4u || !uintr->src[1].ssa || uintr->src[1].ssa->bit_size != 32u) {
+                                const int baseVal = nir_intrinsic_base(uintr);
+                                if (shift > 4u || baseVal < 0 || uint64_t(baseVal) > 0x7FFFFFFFULL ||
+                                    !uintr->src[1].ssa || uintr->src[1].ssa->bit_size != 32u) {
                                     slotSafe = false;
                                     break;
                                 }
@@ -951,8 +968,8 @@ bool promoteReadOnlyBuffersToIsam(nir_shader *nir, const shader::CompileKey &key
 }
 
 // 2. 对确定只读的 global buffer load 标记 ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER（不盲加 ACCESS_CAN_SPECULATE）
-void promoteReadOnlyGlobalLoads(nir_shader *nir, const shader::CompiledStage &stage) {
-    if (envDisabled("TURNIP_DISABLE_RO_GLOBAL")) return;
+void promoteReadOnlyGlobalLoads(nir_shader *nir, const shader::CompileKey &key, const shader::CompiledStage &stage) {
+    if (optDisabled(key, shader::optDisableRoGlobal, "TURNIP_DISABLE_RO_GLOBAL")) return;
     if (stage.arguments.buffersApart) return;
     const WriteSummary ws = scanBufferWrites(nir, stage.arguments);
     if (ws.hasDeviceBarrier || ws.hasUnknownWrite) return;
@@ -980,8 +997,8 @@ void promoteReadOnlyGlobalLoads(nir_shader *nir, const shader::CompiledStage &st
 }
 
 // 3. 循环强度削减（将循环内 iv * stride 转为递增累加）
-bool optLoopStrengthReduction(nir_shader *nir) {
-    if (envDisabled("TURNIP_DISABLE_LSR")) return false;
+bool optLoopStrengthReduction(nir_shader *nir, const shader::CompileKey &key) {
+    if (optDisabled(key, shader::optDisableLsr, "TURNIP_DISABLE_LSR")) return false;
 
     bool anyProgress = false;
     nir_foreach_function_impl(impl, nir) {
@@ -1122,8 +1139,8 @@ bool cfListHasOnlySimpleAluOrConst(nir_block *blk) {
 }
 
 // 4. 安全扁平化循环内单块 `if (x != 0)` 守卫（仅允许纯 ALU/const 或已证实 ACCESS_CAN_SPECULATE 的只读访存，避免越界 fault）
-bool optFlattenRoIneGuardInLoops(nir_shader *nir, const shader::CompiledStage &stage) {
-    if (envDisabled("TURNIP_DISABLE_FLATTEN_RO_IF")) return false;
+bool optFlattenRoIneGuardInLoops(nir_shader *nir, const shader::CompileKey &key, const shader::CompiledStage &stage) {
+    if (optDisabled(key, shader::optDisableFlattenRoIf, "TURNIP_DISABLE_FLATTEN_RO_IF")) return false;
     if (nir->info.stage != MESA_SHADER_COMPUTE || stage.arguments.buffersApart) return false;
 
     const WriteSummary ws = scanBufferWrites(nir, stage.arguments);
@@ -1372,8 +1389,8 @@ bool checkUnrollLoopSafety(nir_loop *loop, nir_if *&outExitIf, bool &outBreakInT
 }
 
 // 5. 对只读、无内层分支的运行时循环做安全 2x/4x 局部展开
-bool optPartialUnroll4x(nir_shader *nir) {
-    if (envDisabled("TURNIP_DISABLE_UNROLL4")) return false;
+bool optPartialUnroll4x(nir_shader *nir, const shader::CompileKey &key) {
+    if (optDisabled(key, shader::optDisableUnroll4, "TURNIP_DISABLE_UNROLL4")) return false;
     if (nir->info.stage != MESA_SHADER_COMPUTE) return false;
 
     auto loopEligible = [](nir_loop *loop, nir_phi_instr *ivPhi) -> bool {
@@ -1778,8 +1795,8 @@ uint32_t knownZeroBits32(nir_def *d, int depth = 0) {
 }
 
 // 6. 将确定位不相交的 `ior(x, const k)` 改写为 `iadd_imm(x, k)`，便于后续向量化与偏移折叠
-void rewriteDisjointIorToIadd(nir_shader *nir) {
-    if (envDisabled("TURNIP_DISABLE_IOR_TO_IADD")) return;
+void rewriteDisjointIorToIadd(nir_shader *nir, const shader::CompileKey &key) {
+    if (optDisabled(key, shader::optDisableIorToIadd, "TURNIP_DISABLE_IOR_TO_IADD")) return;
 
     bool progress = false;
     nir_foreach_function_impl(impl, nir) {
@@ -1821,8 +1838,8 @@ void rewriteDisjointIorToIadd(nir_shader *nir) {
 }
 
 // 7. 将安全流向内存地址/纹理坐标的 32-bit 索引乘法降级为 umul24 / imul24
-bool optLowerAddrImulTo24bit(nir_shader *nir) {
-    if (envDisabled("TURNIP_DISABLE_ADDR_IMUL24")) return false;
+bool optLowerAddrImulTo24bit(nir_shader *nir, const shader::CompileKey &key) {
+    if (optDisabled(key, shader::optDisableAddrImul24, "TURNIP_DISABLE_ADDR_IMUL24")) return false;
     if (nir->info.stage != MESA_SHADER_COMPUTE) return false;
 
     std::function<bool(nir_def *, int)> isKnownNonneg24 = [&](nir_def *d, int depth) -> bool {
@@ -2130,8 +2147,8 @@ bool optLowerAddrImulTo24bit(nir_shader *nir) {
 }
 
 // 8. 将循环内仅流向单一条件 bcsel 的昂贵 SFU 下沉至对应分支
-void optSinkLoopSfuIntoIf(nir_shader *nir) {
-    if (envDisabled("TURNIP_DISABLE_SINK_LOOP_SFU")) return;
+void optSinkLoopSfuIntoIf(nir_shader *nir, const shader::CompileKey &key) {
+    if (optDisabled(key, shader::optDisableSinkLoopSfu, "TURNIP_DISABLE_SINK_LOOP_SFU")) return;
     if (nir->info.stage != MESA_SHADER_COMPUTE) return;
 
     nir_foreach_function_impl(impl, nir) {
@@ -2333,26 +2350,26 @@ void runCleanups(nir_shader *nir, int maxIters, bool withPeephole) {
 
 void optimizeComputeNir(nir_shader *nir, const shader::CompileKey &key, shader::CompiledStage &stage) {
     if (!nir || nir->info.stage != MESA_SHADER_COMPUTE) return;
-    if (envDisabled("TURNIP_DISABLE_COMPUTE_OPT")) return;
+    if (optDisabled(key, shader::optDisableComputeOpt, "TURNIP_DISABLE_COMPUTE_OPT")) return;
 
     applyAndReflectDivSpecs(nir, key, stage);
     promoteReadOnlyBuffersToIsam(nir, key, stage);
-    promoteReadOnlyGlobalLoads(nir, stage);
-    if (optLoopStrengthReduction(nir)) runCleanups(nir, 2, false);
-    if (optFlattenRoIneGuardInLoops(nir, stage)) runCleanups(nir, 2, false);
-    if (optPartialUnroll4x(nir)) {
-        optLoopStrengthReduction(nir);
+    promoteReadOnlyGlobalLoads(nir, key, stage);
+    if (optLoopStrengthReduction(nir, key)) runCleanups(nir, 2, false);
+    if (optFlattenRoIneGuardInLoops(nir, key, stage)) runCleanups(nir, 2, false);
+    if (optPartialUnroll4x(nir, key)) {
+        optLoopStrengthReduction(nir, key);
         runCleanups(nir, 3, true);
     }
-    promoteReadOnlyGlobalLoads(nir, stage);
-    rewriteDisjointIorToIadd(nir);
-    if (optLowerAddrImulTo24bit(nir)) {
+    promoteReadOnlyGlobalLoads(nir, key, stage);
+    rewriteDisjointIorToIadd(nir, key);
+    if (optLowerAddrImulTo24bit(nir, key)) {
         nir_opt_algebraic(nir);
         nir_opt_cse(nir);
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
     }
-    optSinkLoopSfuIntoIf(nir);
+    optSinkLoopSfuIntoIf(nir, key);
 }
 
 }  // namespace compiler

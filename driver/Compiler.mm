@@ -4,6 +4,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <cstdlib>
 #include <sys/sysctl.h>
 
 namespace {
@@ -116,6 +117,30 @@ shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor) {
     return key;
 }
 
+static uint32_t computeOptDisableFlags() {
+    static const uint32_t flags = []() {
+        auto envOn = [](const char *name) {
+            const char *e = std::getenv(name);
+            return e && e[0] == '1';
+        };
+        uint32_t mask = 0;
+        if (envOn("TURNIP_DISABLE_COMPUTE_OPT")) mask |= shader::optDisableComputeOpt;
+        if (envOn("TURNIP_DISABLE_UBO_DIV_SPEC")) mask |= shader::optDisableUboDivSpec;
+        if (envOn("TURNIP_DISABLE_RO_SSBO_ISAM")) mask |= shader::optDisableRoSsboIsam;
+        if (envOn("TURNIP_DISABLE_RO_GLOBAL")) mask |= shader::optDisableRoGlobal;
+        if (envOn("TURNIP_DISABLE_LSR")) mask |= shader::optDisableLsr;
+        if (envOn("TURNIP_DISABLE_FLATTEN_RO_IF")) mask |= shader::optDisableFlattenRoIf;
+        if (envOn("TURNIP_DISABLE_UNROLL4")) mask |= shader::optDisableUnroll4;
+        if (envOn("TURNIP_DISABLE_IOR_TO_IADD")) mask |= shader::optDisableIorToIadd;
+        if (!envOn("TURNIP_ENABLE_ADDR_IMUL24") || envOn("TURNIP_DISABLE_ADDR_IMUL24"))
+            mask |= shader::optDisableAddrImul24;
+        if (envOn("TURNIP_DISABLE_SINK_LOOP_SFU")) mask |= shader::optDisableSinkLoopSfu;
+        if (envOn("TURNIP_DISABLE_CS_SINGLE_LOW_OCC")) mask |= shader::optDisableCsSingleLowOcc;
+        return mask;
+    }();
+    return flags;
+}
+
 shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor) {
     const MTLSize threads = descriptor.requiredThreadsPerThreadgroup;
     shader::CompileKey key = {
@@ -126,6 +151,7 @@ shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor) {
         .openCL = [descriptor respondsToSelector:@selector(openCLModeEnabled)] && descriptor.openCLModeEnabled,
         .codedTextures = wantedCodedTextures,
         .noIsamBuffers = wantedNoIsamBuffers,
+        .optDisableFlags = computeOptDisableFlags(),
     };
     std::ranges::copy(wantedDivSpecs, key.divSpecs);
     return key;
