@@ -66,7 +66,8 @@
     for (NSUInteger i = 0; i < range.length; i++) [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    _dispatches->arguments.setAddress(_recording->upkeep.copy(bytes, length).address, length, index);
+    const Slice slice = _recording->upkeep.copy(bytes, length);
+    _dispatches->arguments.setAddress(slice.address, length, index, 0, slice.contents);
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     AdrenoTexture *bound = (AdrenoTexture *)texture;

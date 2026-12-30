@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "LinkedFunctions.h"
+#import "Arguments.h"
 #include "PipelineVariants.h"
 #import "Recording.h"
 #include "Hazards.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <math.h>
 #include <mutex>
+#include <stdlib.h>
 
 namespace {
 
@@ -631,6 +634,18 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     VkPipeline _commandPipeline;                       // the function as commands run it
     adreno::Allocation _chosen;                        // with _forCommands
     PipelineVariants<AdrenoComputePipeline *> _coded, _wide, _commanded;
+    std::mutex _tpgSpecLock;
+    struct TpgSpecEntry {
+        uint64_t packed;
+        AdrenoComputePipeline *pipeline;               // nullptr 表示已尝试但回退 self，避免强引用环
+    };
+    std::vector<TpgSpecEntry> _tpgSpecEntries;
+    std::mutex _divSpecLock;
+    struct DivSpecEntry {
+        shader::DivSpec specs[shader::maxDivSpecs];
+        AdrenoComputePipeline *pipeline;               // nullptr 表示已尝试但回退 self
+    };
+    std::vector<DivSpecEntry> _divSpecEntries;
 }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device
@@ -658,6 +673,10 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     _imageblockBytes = compiled.imageblockBytes;
     _executionWidth = compiled.threadExecutionWidth;
     _fitting = compiled.maxTotalThreads;
+    std::ranges::copy(compiled.divParams, _divParams);
+    _divParamCount = std::min<uint8_t>(compiled.divParamCount, shader::maxDivSpecs);
+    _tpgSpecFlags = compiled.tpgSpecFlags;
+    _hasDivSpecs = std::ranges::any_of(key.divSpecs, [](const shader::DivSpec &s) { return s.valid != 0; });
     if (compiled.copiesDraws) copied = true;
     return self;
 }
@@ -720,20 +739,122 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
 // A program that does not ask for the maximum may dispatch more threads than the code has registers for. Then the same function is compiled
 // for just that size, slower but whole. What does not fit on a core even so would wait at its first barrier for ever.
 - (AdrenoComputePipeline *)pipelineForThreadgroup:(MTLSize)size in:(Recording &)recording {
-    if ([self takesThreadgroup:size]) return self;
     const NSUInteger threads = size.width * size.height * size.depth;
-    if (!threads || threads > shader::mostThreads) {
-        recording.fail(tooWide);
-        return nil;
+    if (![self takesThreadgroup:size]) {
+        if (!threads || threads > shader::mostThreads) {
+            recording.fail(tooWide);
+            return nil;
+        }
+        const uint64_t packed = size.width | size.height << 16 | size.depth << 32;
+        return findVariant(_wide, packed, _kernel.arguments.codedTextures, tooWide, recording, [&](NSError **error) {
+            MTLComputePipelineDescriptor *exact = [self->_descriptor copy];
+            exact.requiredThreadsPerThreadgroup = size;
+            exact.supportIndirectCommandBuffers = NO;
+            AdrenoComputePipeline *made = [self makeWith:exact error:error];
+            return made && threads <= made->_fitting ? made : nil;
+        });
     }
-    const uint64_t packed = size.width | size.height << 16 | size.depth << 32;
-    return findVariant(_wide, packed, _kernel.arguments.codedTextures, tooWide, recording, [&](NSError **error) {
+
+    // 性能优化 CS-TPG-SPEC：对变长工作组按实际 threadsPerThreadgroup 特化重编译，失败或引入新 spill 时静默回退 self。
+    static const bool disabled = []() {
+        const char *e = getenv("TURNIP_DISABLE_CS_TPG_SPEC");
+        return e && e[0] == '1';
+    }();
+    if (disabled || _requiredThreads.width != 0 || _hasDivSpecs || !threads || threads > shader::mostThreads) return self;
+    const bool wantIdivOrLoop = (_tpgSpecFlags & (shader::tpgSpecWgsIdiv | shader::tpgSpecWgsLoop | shader::tpgSpecHasSpills)) != 0;
+    const bool wantSmallWave = threads <= 64 && _executionWidth == 128;
+    const bool wantBarrierRoom = (_tpgSpecFlags & shader::tpgSpecHasBarrier) != 0 && threads <= 256 && _fitting > threads;
+    if (!wantIdivOrLoop && !wantSmallWave && !wantBarrierRoom) return self;
+
+    const uint64_t packed = uint64_t(size.width) | (uint64_t(size.height) << 16) | (uint64_t(size.depth) << 32);
+    {
+        std::lock_guard lock(_tpgSpecLock);
+        for (const auto &entry : _tpgSpecEntries) {
+            if (entry.packed == packed) return entry.pipeline ?: self;
+        }
+        if (_tpgSpecEntries.size() >= 16) return self;
+    }
+
+    __block NSError *specErr = nil;
+    const uint64_t coded = _kernel.arguments.codedTextures;
+    AdrenoComputePipeline *made = makeForCodedTextures(coded, ^id {
         MTLComputePipelineDescriptor *exact = [self->_descriptor copy];
         exact.requiredThreadsPerThreadgroup = size;
         exact.supportIndirectCommandBuffers = NO;
-        AdrenoComputePipeline *made = [self makeWith:exact error:error];
-        return made && threads <= made->_fitting ? made : nil;
+        return [self makeWith:exact error:&specErr];
     });
+    if (made) {
+        const bool baseNoSpill = (_tpgSpecFlags & shader::tpgSpecHasSpills) == 0;
+        const bool madeHasSpill = (made->_tpgSpecFlags & shader::tpgSpecHasSpills) != 0;
+        if (threads > made->_fitting || (baseNoSpill && madeHasSpill)) made = nil;
+    }
+    std::lock_guard lock(_tpgSpecLock);
+    for (const auto &entry : _tpgSpecEntries) {
+        if (entry.packed == packed) return entry.pipeline ?: self;
+    }
+    if (_tpgSpecEntries.size() < 16) _tpgSpecEntries.push_back({packed, made});
+    return made ?: self;
+}
+
+// 性能优化 UBO-DIV-SPEC：按只读 buffer 中的非零常量整数除数特化重编译，失败或不可读时静默回退 self。
+- (AdrenoComputePipeline *)pipelineForDivSpecs:(const StageArguments &)arguments in:(Recording &)recording {
+    static const bool disabled = []() {
+        const char *e = getenv("TURNIP_DISABLE_UBO_DIV_SPEC");
+        return e && e[0] == '1';
+    }();
+    if (disabled || _hasDivSpecs || _divParamCount == 0) return self;
+
+    shader::DivSpec specs[shader::maxDivSpecs]{};
+    for (uint8_t i = 0; i < _divParamCount; ++i) {
+        const shader::DivParam &param = _divParams[i];
+        if (!param.valid || param.slot >= 31 || (_kernel.arguments.writtenBuffers & (1u << param.slot))) return self;
+        const BoundBuffer &bound = arguments.buffer(param.slot);
+        const void *cpu = bound.cpuAddress();
+        if (!cpu || uint64_t(param.offset) + sizeof(uint32_t) > bound.bytes()) return self;
+        if (bound.memory && recording.wasWritten(bound.memory)) return self;
+        uint32_t val = 0;
+        memcpy(&val, static_cast<const uint8_t *>(cpu) + param.offset, sizeof(val));
+        if (val == 0) return self;
+        specs[i] = {val, param.offset, param.slot, 1};
+    }
+
+    auto matches = [&](const shader::DivSpec (&other)[shader::maxDivSpecs]) {
+        for (uint32_t i = 0; i < shader::maxDivSpecs; ++i) {
+            if (!(specs[i] == other[i])) return false;
+        }
+        return true;
+    };
+
+    {
+        std::lock_guard lock(_divSpecLock);
+        for (const auto &entry : _divSpecEntries) {
+            if (matches(entry.specs)) return entry.pipeline ?: self;
+        }
+        if (_divSpecEntries.size() >= 32) return self;
+    }
+
+    __block NSError *specErr = nil;
+    const uint64_t coded = _kernel.arguments.codedTextures;
+    const auto *specsRef = &specs;
+    AdrenoComputePipeline *made = makeForCodedTextures(coded, ^id {
+        return makeForDivSpecs(*specsRef, ^id {
+            MTLComputePipelineDescriptor *exact = [self->_descriptor copy];
+            exact.supportIndirectCommandBuffers = NO;
+            return [self makeWith:exact error:&specErr];
+        });
+    });
+
+    std::lock_guard lock(_divSpecLock);
+    for (const auto &entry : _divSpecEntries) {
+        if (matches(entry.specs)) return entry.pipeline ?: self;
+    }
+    if (_divSpecEntries.size() < 32) {
+        DivSpecEntry entry{};
+        std::ranges::copy(specs, entry.specs);
+        entry.pipeline = made;
+        _divSpecEntries.push_back(entry);
+    }
+    return made ?: self;
 }
 
 REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *)descriptor)

@@ -55,6 +55,29 @@ public:
     const std::vector<Segment> &segments() const { return _segments; }
     const std::vector<AdrenoResidencySet *> &residencySets() const { return _residencySets; }
 
+    // 追踪当前命令缓冲区及历史上曾被 GPU 写入的 buffer 内存，防止 UBO-DIV-SPEC 读取过期 CPU 值。
+    void markWritten(AdrenoMemory *memory) {
+        if (!memory) return;
+        memory->_gpuWritten.store(true, std::memory_order_relaxed);
+        if (_writtenOverflow) return;
+        for (AdrenoMemory *__unsafe_unretained existing : _writtenMemory) {
+            if (existing == memory) return;
+        }
+        if (_writtenMemory.size() >= 64) {
+            _writtenOverflow = true;
+            return;
+        }
+        _writtenMemory.push_back(memory);
+    }
+    bool wasWritten(AdrenoMemory *memory) const {
+        if (!memory) return false;
+        if (memory->_gpuWritten.load(std::memory_order_relaxed) || _writtenOverflow) return true;
+        for (AdrenoMemory *__unsafe_unretained existing : _writtenMemory) {
+            if (existing == memory) return true;
+        }
+        return false;
+    }
+
     struct Times { uint64_t start, end; };             // as mach_absolute_time
     Times finish(bool ran);                            // once the GPU is done with it, and it with what it used
 
@@ -68,6 +91,8 @@ private:
     std::vector<Segment> _segments;
     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
     std::vector<AdrenoResidencySet *> _residencySets;
+    std::vector<AdrenoMemory *__unsafe_unretained> _writtenMemory;
+    bool _writtenOverflow = false;
     NSError *_Nullable _failure = nil;
     Slice _times = {};                                 // the GPU's, when it starts and when it is done
     os_unfair_lock _lock = OS_UNFAIR_LOCK_INIT;

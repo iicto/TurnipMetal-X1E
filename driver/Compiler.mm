@@ -9,6 +9,7 @@
 namespace {
 
 thread_local uint64_t wantedCodedTextures;             // see makeForCodedTextures
+thread_local shader::DivSpec wantedDivSpecs[shader::maxDivSpecs];  // see makeForDivSpecs
 
 void *copyKey(const shader::CompileKey &key, NSData *libraries, NSUInteger *size) {
     *size = sizeof key + libraries.length;
@@ -116,7 +117,7 @@ shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor) {
 
 shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor) {
     const MTLSize threads = descriptor.requiredThreadsPerThreadgroup;
-    return {
+    shader::CompileKey key = {
         .stage = shader::Stage::Compute,
         .threads = {uint16_t(threads.width), uint16_t(threads.height), uint16_t(threads.depth)},
         .takesCommands = descriptor.supportIndirectCommandBuffers,
@@ -124,12 +125,21 @@ shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor) {
         .openCL = [descriptor respondsToSelector:@selector(openCLModeEnabled)] && descriptor.openCLModeEnabled,
         .codedTextures = wantedCodedTextures,
     };
+    std::ranges::copy(wantedDivSpecs, key.divSpecs);
+    return key;
 }
 
 id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
     wantedCodedTextures = textures;
     id made = make();
     wantedCodedTextures = 0;
+    return made;
+}
+
+id makeForDivSpecs(const shader::DivSpec (&specs)[shader::maxDivSpecs], NS_NOESCAPE id (^make)(void)) {
+    std::ranges::copy(specs, wantedDivSpecs);
+    id made = make();
+    std::ranges::fill(wantedDivSpecs, shader::DivSpec{});
     return made;
 }
 

@@ -82,6 +82,8 @@ AdrenoRenderPipeline *_Nullable chosenPipeline(AdrenoDevice *device, NSUInteger 
 // The vertex buffers whose stride one of them has and another leaves open.
 uint32_t disputedStrides(AdrenoDevice *device);
 
+class StageArguments;
+
 @interface AdrenoComputePipeline : _MTLComputePipelineState {
 @public
     AdrenoDevice *__unsafe_unretained _device;
@@ -92,6 +94,10 @@ uint32_t disputedStrides(AdrenoDevice *device);
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
     uint32_t _imageblockBytes;                         // of a pixel
+    shader::DivParam _divParams[shader::maxDivSpecs];  // 可特化的运行时常量除数参数反射
+    uint8_t _divParamCount;
+    uint8_t _tpgSpecFlags;
+    bool _hasDivSpecs;
     const shader::KernelPipeline *_Nullable _forCommands;               // how those of indirect command buffers bind it, if they may
     MTLComputePipelineReflection *_Nullable _reflection;                // when Metal 4 was asked for it
 }
@@ -101,6 +107,7 @@ uint32_t disputedStrides(AdrenoDevice *device);
                                   error:(NSString *_Nullable *_Nullable)error;
 - (nullable AdrenoComputePipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(Recording &)recording;
 - (nullable AdrenoComputePipeline *)pipelineForThreadgroup:(MTLSize)size in:(Recording &)recording;
+- (AdrenoComputePipeline *)pipelineForDivSpecs:(const StageArguments &)arguments in:(Recording &)recording;
 - (nullable AdrenoComputePipeline *)pipelineForCommandsIn:(Recording &)recording;           // with _forCommands
 - (bool)takesThreadgroup:(MTLSize)size;                // as it is
 @end

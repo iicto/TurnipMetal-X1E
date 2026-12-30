@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
     AdrenoDevice *__unsafe_unretained _device;
     adreno::Allocation _allocation;
     std::atomic<uint64_t> _place;                      // in the last HazardTable to have seen it
+    std::atomic<bool> _gpuWritten;                     // 曾被 GPU 写入过，UBO-DIV-SPEC 不再直接读其 CPU 内容
     bool _tracked;
     bool _memoryless;                                  // see takeMemoryless:
     bool _sparse;                                      // addresses, whose memory others own: see SparseTiles

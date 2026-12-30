@@ -13,10 +13,14 @@ NS_ASSUME_NONNULL_BEGIN
 struct BoundBuffer {
     uint64_t start, length, offset;                    // where it starts, and what of it is bound
     AdrenoMemory *__unsafe_unretained _Nullable memory;                 // null when all that is known is its address
+    const void *_Nullable cpuBase;                     // offset==0 时的 CPU 可读指针（仅 Shared/Managed/setBytes）
     uint32_t stride;                                   // of its elements, when the pipeline leaves that to the encoder
 
     uint64_t address() const { return start + offset; }
     uint64_t bytes() const { return offset < length ? length - offset : 0; }
+    const void *_Nullable cpuAddress() const {
+        return cpuBase && offset <= length ? static_cast<const uint8_t *>(cpuBase) + offset : nullptr;
+    }
 };
 
 // Puts the threadgroup memory that a client gives a function, BYTES of each index, behind the function's OWN. Returns the size of all.
@@ -38,15 +42,18 @@ class StageArguments {
 public:
     // The callers see to it that the objects live, so the table holds plain pointers.
     void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0) {
-        _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
+        const void *cpu = (buffer && buffer->_memory && storageMode(buffer->_options) != MTLStorageModePrivate)
+                              ? buffer->_memory->_allocation.contents
+                              : nullptr;
+        _buffers[index] = buffer ? BoundBuffer{buffer->_address, buffer->_length, offset, buffer->_memory, cpu, uint32_t(stride)} : BoundBuffer{};
         _version++;
     }
-    void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0) {
-        _buffers[index] = {address, bytes, 0, nil, uint32_t(stride)};
+    void setAddress(uint64_t address, uint64_t bytes, NSUInteger index, NSUInteger stride = 0, const void *_Nullable cpu = nullptr) {
+        _buffers[index] = {address, bytes, 0, nil, cpu, uint32_t(stride)};
         _version++;
     }
     void setStructure(AdrenoAccelerationStructure *_Nullable structure, NSUInteger index) {
-        _buffers[index] = structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory} : BoundBuffer{};
+        _buffers[index] = structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory, nullptr, 0} : BoundBuffer{};
         _version++;
     }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {

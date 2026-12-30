@@ -53,6 +53,7 @@ void Dispatches::order(const shader::Arguments &used, bool fromMemory, AdrenoMem
     if (_serial) hazards.beginScope();
     _arguments->forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
         hazards.access(memory, bit(UnitCompute), written ? bit(UnitCompute) : 0);
+        if (written) _recording.markWritten(memory);
     });
     hazards.access(_indirect);
     if (fromMemory || _region) hazards.readArguments();
@@ -88,6 +89,7 @@ void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect)
     const uint32_t *size = asked.threadsPerThreadgroup;
     AdrenoComputePipeline *fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_recording];
     if (!fitting) return;
+    fitting = [fitting pipelineForDivSpecs:*_arguments in:_recording];
     const shader::Arguments &used = fitting->_kernel.arguments;
     const bool hasImageblock = used.threadgroupBuffers >> shader::imageblockMemory;
     if (hasImageblock && !placeImageblock(fitting, size)) return;

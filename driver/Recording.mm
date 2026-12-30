@@ -30,7 +30,10 @@ void Recording::step(adreno::Step step, uint64_t record, uint32_t width, uint32_
                      AdrenoMemory *written) {
     for (AdrenoMemory *memory : read)
         if (memory) hazards.access(memory, bit(UnitCompute), 0);
-    if (written) hazards.access(written, 0, bit(UnitCompute));
+    if (written) {
+        hazards.access(written, 0, bit(UnitCompute));
+        markWritten(written);
+    }
     recordBarrier();
     this->step(step, record, {.threadsPerGrid = {width, height, 1}});
 }

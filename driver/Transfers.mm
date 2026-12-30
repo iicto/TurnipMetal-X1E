@@ -79,6 +79,7 @@ void Transfers::order(AdrenoResource *source, AdrenoResource *destination) {
     }
     _recording.upkeep.retain(destination);
     _recording.hazards.access(destination->_memory, 0, bit(UnitTransfer));
+    _recording.markWritten(destination->_memory);
     _recording.recordBarrier();
 }
 
@@ -232,6 +233,7 @@ bool Transfers::resolve(AdrenoCounterSampleBuffer *samples, NSRange range, Adren
     if (_serial) _recording.hazards.beginScope();
     _recording.upkeep.retain(destination);
     _recording.hazards.access(destination->_memory, 0, bit(UnitCompute));
+    _recording.markWritten(destination->_memory);
     [samples->_heap resolve:range to:destination->_address + offset in:_recording];
     return true;
 }
