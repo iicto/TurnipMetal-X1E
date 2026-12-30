@@ -57,7 +57,8 @@ struct CompileKey {                                    // and after it the files
     uint8_t flipsPointCoord : 1;   // fragment: a point's coordinate goes up, not down
     uint16_t threads[3];           // compute: the threadgroup size the pipeline requires, or zero
     uint32_t takesCommands : 1;    // indirect command buffers may use the pipeline
-    uint32_t deeperCalls : 7;      // how many calls through a table there may be inside of one, one behind the other
+    uint32_t deeperCalls : 6;      // 调用表递归嵌套上限 (0..endlessCalls=63)
+    uint32_t openCL : 1;           // 计算管线以 OpenCL 模式创建（MTLComputePipelineDescriptor.openCLModeEnabled）
     uint32_t colorCodes : 24;      // fragment, tile function: a ColorCode of three bits per colour attachment
     Tessellation tessellation;     // vertex
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes

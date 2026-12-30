@@ -121,6 +121,7 @@ shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor) {
         .threads = {uint16_t(threads.width), uint16_t(threads.height), uint16_t(threads.depth)},
         .takesCommands = descriptor.supportIndirectCommandBuffers,
         .deeperCalls = deeperCalls(descriptor.maxCallStackDepth),
+        .openCL = [descriptor respondsToSelector:@selector(openCLModeEnabled)] && descriptor.openCLModeEnabled,
         .codedTextures = wantedCodedTextures,
     };
 }

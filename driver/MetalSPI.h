@@ -274,6 +274,11 @@ typedef NS_ENUM(NSUInteger, MTLLogicOperation) {
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device pipelineStateDescriptor:(MTLComputePipelineDescriptor *)descriptor;
 @end
 
+// OpenCL.framework 创建计算管线时会设置该私有属性，用于区分 OpenCL 数学精度与 barrier 标志语义
+@interface MTLComputePipelineDescriptor (TurnipSPI)
+@property (nonatomic) BOOL openCLModeEnabled;
+@end
+
 @interface _MTLFunctionHandle : NSObject <MTLFunctionHandle>
 - (nullable instancetype)initWithFunctionType:(MTLFunctionType)type name:(NSString *)name device:(id<MTLDevice>)device;
 @end

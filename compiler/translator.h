@@ -154,6 +154,9 @@ public:
     Value call(const llvm::Function &, std::vector<Value> arguments);
 
     bool isTile() const { return entry.stage == shader::Stage::Compute && key.samples; }          // a function that a render pass dispatches
+    // 结合管线键与 AIR 元数据判断来源语言（macOS OpenCL.framework 依赖 MTLComputePipelineDescriptor.openCLModeEnabled）
+    bool isOpenCL() const { return key.openCL || entry.isOpenCL; }
+    bool isMetal() const { return !key.openCL && entry.isMetal; }
 
     // imageblock.cpp
     bool inPass() const { return isTile() || entry.stage == shader::Stage::Fragment; }

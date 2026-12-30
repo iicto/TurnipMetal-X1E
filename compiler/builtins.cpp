@@ -471,9 +471,9 @@ Value barrier(const Call &c) {
     auto *rawFlags = dyn_cast<llvm::ConstantInt>(c.operand(0));
     uint64_t flagBits = 1 | 2 | 4;
     if (rawFlags) {
-        if (ordered || c.t.entry.isMetal) {
+        if (ordered || c.t.isMetal()) {
             flagBits = rawFlags->getZExtValue();
-        } else if (c.t.entry.isOpenCL) {
+        } else if (c.t.isOpenCL()) {
             const uint64_t clFlags = rawFlags->getZExtValue();
             flagBits = ((clFlags & 1u) ? 2u : 0u) | ((clFlags & 2u) ? 1u : 0u) | ((clFlags & 4u) ? 4u : 0u) | (clFlags & ~7ull);
         }
@@ -964,7 +964,7 @@ Emit find(StringRef name, bool isOpenCL) {
 Value emitBuiltin(Translator &t, const llvm::CallInst &call, StringRef name) {
     StringRef bare = name;
     if (!bare.consume_front("air.") && !bare.consume_front("llvm.")) throw Refusal("The function " + name.str() + " is not linked in");
-    auto emit = find(bare, t.entry.isOpenCL);
+    auto emit = find(bare, t.isOpenCL());
     if (!emit) throw Refusal("The function " + name.str() + " is not supported");
     if (bare.starts_with("simd_") || bare.starts_with("simdgroup_")) t.stage.threadExecutionWidth = simdgroupThreads;
     return emit({t, call, bare});
