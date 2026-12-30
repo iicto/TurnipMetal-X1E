@@ -48,6 +48,30 @@ constexpr unsigned vertexNumberVarying = 30;
 constexpr uint32_t primitiveNumbers = 2;
 constexpr unsigned primitiveNumberVarying = 29;
 
+constexpr uint32_t maxDivSpecs = 4;
+struct DivSpec {
+    uint32_t value;
+    uint16_t offset;
+    uint8_t slot;
+    uint8_t valid;
+    bool operator==(const DivSpec &) const = default;
+};
+static_assert(sizeof(DivSpec) == 8 && std::has_unique_object_representations_v<DivSpec>);
+
+struct DivParam {
+    uint16_t offset;
+    uint8_t slot;
+    uint8_t valid;
+    bool operator==(const DivParam &) const = default;
+};
+static_assert(sizeof(DivParam) == 4 && std::has_unique_object_representations_v<DivParam>);
+
+// CompiledStage::tpgSpecFlags 位定义
+constexpr uint8_t tpgSpecWgsIdiv    = 1u << 0;
+constexpr uint8_t tpgSpecWgsLoop    = 1u << 1;
+constexpr uint8_t tpgSpecHasSpills  = 1u << 2;
+constexpr uint8_t tpgSpecHasBarrier = 1u << 3;
+
 // Everything outside the function itself that its machine code depends on.
 struct CompileKey {                                    // and after it the files of dynamic libraries, a uint32_t with its size before each
     Stage stage;
@@ -63,6 +87,7 @@ struct CompileKey {                                    // and after it the files
     Tessellation tessellation;     // vertex
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes
     uint32_t varyings[32];         // vertex, mesh: CompiledStage::varyings of the fragment function
+    DivSpec divSpecs[maxDivSpecs]; // compute: 运行时常量除数特化（valid==0 表示未启用）
 
     constexpr ColorCode colorCode(unsigned attachment) const { return ColorCode(colorCodes >> 3 * attachment & 7); }
     constexpr void setColorCode(unsigned attachment, ColorCode code) { colorCodes |= unsigned(code) << 3 * attachment; }
@@ -522,6 +547,9 @@ struct CompiledStage {
     uint32_t meshBytes;                                // object: of the payload it declares; mesh: the most that a threadgroup makes
     uint32_t vertexAttributes, floatAttributes;        // vertex: attribute indices it fetches, and those of floating point
     uint32_t varyings[32];                             // fragment, of OpenGL: hashes of its inputs' names, by location; and vertexNumbers
+    DivParam divParams[maxDivSpecs];                   // compute: 可特化的只读 buffer 常量除数参数反射
+    uint8_t divParamCount;
+    uint8_t tpgSpecFlags;                              // compute: tpgSpec* 位标志
     // Vertex, then tessellation control and evaluation. Of a kernel, its code; and if the key says so, that which takes commands. Of a mesh
     // function, its code and that of the vertex function that draws what it makes.
     uint32_t codeBytes[3];

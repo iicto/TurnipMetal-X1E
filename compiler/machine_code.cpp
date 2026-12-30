@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "machine_code.h"
+#include "compute_opt.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -236,6 +238,7 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
         std::unordered_map<nir_def *, bool> uniformMemo;
         NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, &uniformMemo);
         tu_preprocess_nir(&compiler, s, &k);
+        if (which == MESA_SHADER_COMPUTE) optimizeComputeNir(s, key, stage);
     }
 
     // All waves of a threadgroup that has barriers are on the core at once: with 1024 threads each has 12 registers, with 256 the 48 that code
@@ -243,16 +246,53 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     // fit gets the registers it needs, and its limit is the threads that leaves room for. The driver compiles it again for a program that
     // dispatches more all the same.
     nir_shader *&compute = nir[MESA_SHADER_COMPUTE];
+    const char *disableLowOccEnv = std::getenv("TURNIP_DISABLE_CS_SINGLE_LOW_OCC");
+    const bool allowLowOccRetry = !(disableLowOccEnv && disableLowOccEnv[0] == '1') &&
+                                  compute && keys[MESA_SHADER_COMPUTE].real_wavesize == IR3_SINGLE_OR_DOUBLE;
     nir_shader *spare = compute && compute->info.workgroup_size_variable && !maxTotalThreads ? nir_shader_clone(nullptr, compute) : nullptr;
+    nir_shader *lowOccSpare = allowLowOccRetry ? nir_shader_clone(nullptr, compute) : nullptr;
     const uint32_t pushConstantBytes = shader::pushConstantBytes(key.takesCommands || key.amplification > 1);
-    Compiled best(compiler, nir, keys, pushConstantBytes, most);
+    unsigned bestThreads = most;
+    Compiled best(compiler, nir, keys, pushConstantBytes, bestThreads);
     if (spare && (best.failed || best.spills())) {
         compute = std::exchange(spare, nullptr);
         Compiled roomy(compiler, nir, keys, pushConstantBytes, 256);
-        if (!roomy.failed && (best.failed || roomy.spills() < best.spills())) std::swap(best, roomy);
+        if (!roomy.failed && (best.failed || roomy.spills() < best.spills())) {
+            std::swap(best, roomy);
+            bestThreads = 256;
+        }
         roomy.free(compiler);
     }
     ralloc_free(spare);
+
+    // 当 IR3_SINGLE_OR_DOUBLE 选了 wave=128 但存在 spill 或 max_waves <= 4 时，尝试 wave=64 以翻倍并发度或消除 spill。
+    if (lowOccSpare && !best.failed && best.stages[MESA_SHADER_COMPUTE]) {
+        const auto *v = best.stages[MESA_SHADER_COMPUTE]->variant;
+        if (v->info.double_threadsize && (v->pvtmem_size > 0u || v->info.max_waves <= 4u)) {
+            nir_shader *singleNir[MESA_SHADER_STAGES]{};
+            tu_shader_key singleKeys[MESA_SHADER_STAGES]{};
+            singleNir[MESA_SHADER_COMPUTE] = std::exchange(lowOccSpare, nullptr);
+            singleKeys[MESA_SHADER_COMPUTE] = keys[MESA_SHADER_COMPUTE];
+            const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupInfo = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                .requiredSubgroupSize = baseWidth,
+            };
+            tu_shader_key_subgroup_size(&singleKeys[MESA_SHADER_COMPUTE], false, true, &subgroupInfo, &compiler);
+            singleNir[MESA_SHADER_COMPUTE]->info.api_subgroup_size = baseWidth;
+            singleNir[MESA_SHADER_COMPUTE]->info.min_subgroup_size = baseWidth;
+            singleNir[MESA_SHADER_COMPUTE]->info.max_subgroup_size = baseWidth;
+            Compiled single(compiler, singleNir, singleKeys, pushConstantBytes, bestThreads);
+            if (!single.failed && single.stages[MESA_SHADER_COMPUTE]) {
+                const auto *v2 = single.stages[MESA_SHADER_COMPUTE]->variant;
+                const bool betterSpill = v2->pvtmem_size < v->pvtmem_size;
+                const bool betterOcc = v2->pvtmem_size <= v->pvtmem_size && v->info.max_waves <= 4u &&
+                                       v2->info.max_waves >= v->info.max_waves * 2u;
+                if (betterSpill || betterOcc) std::swap(best, single);
+            }
+            single.free(compiler);
+        }
+    }
+    ralloc_free(lowOccSpare);
 
     unsigned written = 0;
     unsigned actualWidth = requestedWidth;
@@ -270,8 +310,11 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
             blob_finish(&bytes);
             if (!requestedWidth && s->variant->info.subgroup_size)
                 actualWidth = actualWidth ? std::min<unsigned>(actualWidth, s->variant->info.subgroup_size) : s->variant->info.subgroup_size;
-            if (s->variant->type == MESA_SHADER_COMPUTE)
+            if (s->variant->type == MESA_SHADER_COMPUTE) {
                 stage.maxTotalThreads = s->variant->has_barrier ? std::min<unsigned>(most, s->variant->info.max_waves * s->variant->info.subgroup_size) : most;
+                if (s->variant->has_barrier) stage.tpgSpecFlags |= shader::tpgSpecHasBarrier;
+                if (s->variant->pvtmem_size > 0u || best.privateAccesses() > 0u) stage.tpgSpecFlags |= shader::tpgSpecHasSpills;
+            }
         }
     }
     if (!best.failed) stage.threadExecutionWidth = actualWidth ? actualWidth : baseWidth;
